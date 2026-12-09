@@ -1,0 +1,41 @@
+{
+  "resources": [
+    {
+      "name": "web-abc123", "displayName": "web", "resourceType": "Executable", "state": "Running",
+      "urls": [
+        {"name": "http", "displayName": "http", "url": "http://localhost:12175"},
+        {"name": "https", "displayName": "https", "url": "https://localhost:12176/"}
+      ],
+      "environment": {"API_KEY": "SECRETENV"}
+    },
+    {
+      "name": "api-def456", "displayName": "api", "resourceType": "Project", "state": "Running",
+      "urls": [
+        {"name": "http", "displayName": "http", "url": "http://127.0.0.1:12180/swagger?token=SECRETQUERY"},
+        {"name": "v6", "displayName": "v6", "url": "http://[::1]:12181"},
+        {"name": "dup", "displayName": "dup", "url": "http://localhost:12175"}
+      ]
+    },
+    {
+      "name": "aspire-dashboard-x", "displayName": "aspire-dashboard", "resourceType": "Executable", "state": "Running",
+      "urls": [{"name": "https", "displayName": "Dashboard", "url": "https://localhost:12172/login?t=SECRETTOKEN"}]
+    },
+    {
+      "name": "db-1", "displayName": "db", "resourceType": "Container", "state": "Running",
+      "urls": [{"name": "tcp", "displayName": "tcp", "url": "tcp://localhost:5432"}]
+    },
+    {
+      "name": "old-1", "displayName": "old", "resourceType": "Executable", "state": "Finished",
+      "urls": [{"name": "http", "displayName": "http", "url": "http://localhost:12190"}]
+    },
+    {
+      "name": "ext-1", "displayName": "ext", "resourceType": "ExternalService", "state": "Running",
+      "urls": [{"name": "http", "displayName": "http", "url": "https://example.com:443"}]
+    },
+    {
+      "name": "bad-1", "displayName": "bad", "resourceType": "Executable", "state": "Running",
+      "urls": [{"name": "x", "displayName": "x", "url": "http://localhost:notaport"}, {"name": "y", "displayName": "y", "url": "::::"},
+               {"name": "z", "displayName": "z", "url": "http://localhost:0"}, {"name": "w", "displayName": "w", "url": "http://localhost:70000"}]
+    }
+  ]
+}

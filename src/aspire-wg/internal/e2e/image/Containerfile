@@ -1,0 +1,6 @@
+# Root filesystem for the LXC end-to-end test containers (relay, server, consumer).
+# Only the tools aspire-wg shells out to, plus curl/ping for the assertions.
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends wireguard-tools nftables iproute2 procps curl iputils-ping ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
