@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -186,6 +187,46 @@ func TestTwoStoresOnSameFileSeeEachOthersChanges(t *testing.T) {
 	}
 	if got := a.Peers(); len(got) != 1 || got[0].Name != "y" {
 		t.Fatalf("b's save must not resurrect revoked peer: %v", got)
+	}
+}
+
+func TestConcurrentInvitesAcrossStores(t *testing.T) {
+	first, clk, path := newStore(t)
+	const count = 16
+	stores := []*Store{first}
+	for i := 1; i < count; i++ {
+		s, err := New(path, subnet, clk.now, &counterReader{n: byte(i * 32)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores = append(stores, s)
+	}
+	start := make(chan struct{})
+	errs := make(chan error, count)
+	var wg sync.WaitGroup
+	for _, s := range stores {
+		wg.Add(1)
+		go func(s *Store) {
+			defer wg.Done()
+			<-start
+			_, err := s.Invite(wgconf.RoleConsumer, time.Hour)
+			errs <- err
+		}(s)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("invite: %v", err)
+		}
+	}
+	s, err := New(path, subnet, clk.now, &counterReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(s.st.Invites); got != count {
+		t.Fatalf("got %d invites, want %d", got, count)
 	}
 }
 

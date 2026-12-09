@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"aspirewg/internal/wgconf"
@@ -69,7 +68,7 @@ func (s *Store) lock() (unlock func(), err error) {
 	s.mu.Lock()
 	f, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err == nil {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		err = lockFile(f)
 	}
 	if err != nil {
 		if f != nil {

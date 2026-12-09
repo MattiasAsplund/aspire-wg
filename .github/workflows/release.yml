@@ -1,0 +1,98 @@
+name: Build and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/aspire-wg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/aspire-wg/go.mod
+          cache-dependency-path: src/aspire-wg/go.sum
+      - run: go test ./...
+
+  test-locking:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: src/aspire-wg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/aspire-wg/go.mod
+          cache-dependency-path: src/aspire-wg/go.sum
+      - run: go test ./internal/relay
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, darwin, windows]
+        goarch: [amd64, arm64]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src/aspire-wg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/aspire-wg/go.mod
+          cache-dependency-path: src/aspire-wg/go.sum
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          name="aspire-wg-${GOOS}-${GOARCH}"
+          if [ "$GOOS" = windows ]; then name="${name}.exe"; fi
+          mkdir -p dist
+          go build -trimpath -o "dist/${name}" ./cmd/aspire-wg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aspire-wg-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: src/aspire-wg/dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, test-locking, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          tag="build-${COMMIT_SHA}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --target "$COMMIT_SHA" \
+              --title "Build ${COMMIT_SHA}" --generate-notes
+          fi

@@ -93,6 +93,12 @@ Install WireGuard tools with your package manager, for example `sudo dnf install
 
 ## Building
 
+Each push to `main` that passes the build and tests publishes a GitHub release
+tagged `build-<commit SHA>`. Its assets include Linux, macOS (`darwin`) and
+Windows binaries for both amd64 and arm64. Pull requests build the same targets
+without publishing a release. The relay is still Linux-only; macOS and Windows
+builds do not imply that the client workflow has been validated on those systems.
+
 From the repository:
 
 ```bash
