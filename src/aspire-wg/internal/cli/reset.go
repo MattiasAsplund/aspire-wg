@@ -1,0 +1,69 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"slices"
+	"strings"
+)
+
+// cmdReset removes this machine's aspire-wg configuration. Only files that
+// aspire-wg creates are deleted, since ASPIRE_WG_DIR may hold other things.
+func cmdReset(env Env, args []string) error {
+	if len(args) != 0 {
+		return errors.New("--reset: takes no arguments")
+	}
+	if _, err := os.Stat(env.Dir); errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(env.Out, "nothing to reset: %s does not exist\n", env.Dir)
+		return nil
+	}
+	// Fail before touching the tunnel if we could not delete the files anyway.
+	probe, err := os.CreateTemp(env.Dir, ".reset-*")
+	if err != nil {
+		return fmt.Errorf("--reset: cannot change %s (run with sudo?): %w", env.Dir, err)
+	}
+	probe.Close()
+	if err := os.Remove(probe.Name()); err != nil {
+		return err
+	}
+
+	// Once wg0.conf is gone `down` cannot work, so take the tunnel down first.
+	conf := env.path(iface + ".conf")
+	if exists(conf) {
+		up, err := env.Runner.Run("", "wg", "show", "interfaces")
+		if err != nil {
+			return fmt.Errorf("--reset: cannot tell whether the tunnel is up: %w", err)
+		}
+		if slices.Contains(strings.Fields(up), iface) {
+			if _, err := env.Runner.Run("", "wg-quick", "down", conf); err != nil {
+				return fmt.Errorf("--reset: could not take the tunnel down: %w", err)
+			}
+		}
+	}
+
+	files := []string{"state.json.lock"}
+	for _, f := range []string{"private.key", iface + ".conf", "network.json", "state.json", publicAddressFile} {
+		files = append(files, f, f+".tmp")
+	}
+	for _, f := range files {
+		if err := os.Remove(env.path(f)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("--reset: %w", err)
+		}
+	}
+
+	left, err := os.ReadDir(env.Dir)
+	if err != nil {
+		return err
+	}
+	if len(left) > 0 {
+		fmt.Fprintf(env.Out, "configuration removed; kept %s, which holds files aspire-wg did not create\n", env.Dir)
+		return nil
+	}
+	if err := os.Remove(env.Dir); err != nil {
+		return fmt.Errorf("--reset: %w", err)
+	}
+	fmt.Fprintf(env.Out, "configuration removed, including %s\n", env.Dir)
+	return nil
+}

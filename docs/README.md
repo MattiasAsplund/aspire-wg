@@ -260,7 +260,7 @@ joined as dev-anna (server) with address 10.88.0.2
 bring the tunnel up with: aspire-wg up
 ```
 
-`join` refuses to overwrite an existing `wg0.conf`. To re-join, run `aspire-wg down`, remove the old configuration deliberately, and use a fresh invite.
+`join` refuses to overwrite an existing `wg0.conf`. To re-join, run `sudo aspire-wg --reset` and use a fresh invite.
 
 ## 2. Bring the tunnel up
 
@@ -384,6 +384,7 @@ aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|
 aspire-wg expose [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
 aspire-wg revoke <name>
 aspire-wg up | down | status
+aspire-wg --reset
 ```
 
 | Command | Runs on | Purpose |
@@ -396,6 +397,7 @@ aspire-wg up | down | status
 | `expose` | server | Publish AppHost endpoints on the VPN address. |
 | `up`, `down` | all | `wg-quick up/down` on `wg0.conf`. |
 | `status` | all | Peers, handshake age, transfer counters. |
+| `--reset` | all | Take the tunnel down and delete this machine's configuration (see below). |
 
 # Files and environment
 
@@ -410,6 +412,21 @@ State lives in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`):
 | `state.json` | relay | Peers and hashed invites (file-locked). |
 
 All files are written with mode `0600`, except `vpn-address` (`0644`).
+
+## Removing the configuration
+
+```bash
+sudo aspire-wg --reset
+```
+
+`--reset` takes the tunnel down if it is up, then deletes the files above, including temporary and lock files, and the directory itself. It **does not ask for confirmation** and cannot be undone.
+
+- A directory that holds other files is kept, and so are those files.
+- If the tunnel cannot be taken down, nothing is deleted.
+- If you set `ASPIRE_WG_DIR`, pass it through `sudo`, or the default directory is reset instead.
+- On a server or consumer, the relay still lists the machine: run `sudo aspire-wg revoke <name>` there. Join again with a new invite.
+- On the relay, it deletes the relay's keys and peer list. Every machine has to be enrolled again.
+- Stop `serve` and `expose` first. The binary and the Aspire installation are not touched.
 
 ---
 

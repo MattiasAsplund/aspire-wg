@@ -69,7 +69,8 @@ const usage = `usage: aspire-wg <command>
   expose [--apphost PATH] [--interval 5s] [--bind ADDR]
                                      (server: publish the running AppHost's endpoints on the VPN address)
   revoke <name>                      (relay)
-  up | down | status`
+  up | down | status
+  --reset                            (take the tunnel down and delete this machine's configuration)`
 
 func (e Env) path(f string) string { return filepath.Join(e.Dir, f) }
 
@@ -78,6 +79,8 @@ func Run(ctx context.Context, env Env, args []string) error {
 		return errors.New(usage)
 	}
 	switch args[0] {
+	case "--reset":
+		return cmdReset(env, args[1:])
 	case "init":
 		return cmdInit(env, args[1:])
 	case "invite":
