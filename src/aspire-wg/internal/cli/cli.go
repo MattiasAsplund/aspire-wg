@@ -46,6 +46,8 @@ type Forwarder interface {
 type Env struct {
 	Dir    string
 	Runner Runner
+	// Aspire is the command that runs the Aspire CLI (empty: "aspire").
+	Aspire string
 	Out    io.Writer
 	Now    func() time.Time
 	Rand   io.Reader
@@ -374,6 +376,12 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 	if err := writeFile(conf, []byte(wgconf.RenderClient(priv, addr, n))); err != nil {
 		return err
 	}
+	// Only servers run expose, so only they publish their address.
+	if string(resp.Role) == "server" {
+		if err := env.publishAddress(netip.PrefixFrom(addr, subnet.Bits())); err != nil {
+			return err
+		}
+	}
 	fmt.Fprintf(env.Out, "joined as %s (%s) with address %s\nbring the tunnel up with: aspire-wg up\n", *name, resp.Role, addr)
 	return nil
 }
@@ -427,30 +435,21 @@ func cmdExpose(ctx context.Context, env Env, args []string) error {
 	if *interval <= 0 {
 		return errors.New("expose: --interval must be positive")
 	}
-	var bind netip.Addr
+	prefix, prefixErr := env.vpnPrefix()
+	bind := prefix.Addr()
 	if *bindFlag != "" {
 		a, err := netip.ParseAddr(*bindFlag)
 		if err != nil {
 			return fmt.Errorf("expose: bad --bind: %w", err)
 		}
 		bind = a
-	} else {
-		conf, err := os.ReadFile(env.path(iface + ".conf"))
-		if err != nil {
-			return fmt.Errorf("expose: no VPN configuration (run join first, or pass --bind): %w", err)
-		}
-		if bind, err = wgconf.ParseAddress(string(conf)); err != nil {
-			return err
-		}
+	} else if prefixErr != nil {
+		return fmt.Errorf("expose: no VPN address (run join first, or pass --bind): %w", prefixErr)
 	}
 	relayURL := *relayFlag
-	if relayURL == "" {
+	if relayURL == "" && prefixErr == nil {
 		// The relay's VPN address is the first host address of our subnet.
-		if conf, err := os.ReadFile(env.path(iface + ".conf")); err == nil {
-			if p, err := wgconf.ParsePrefix(string(conf)); err == nil {
-				relayURL = "http://" + net.JoinHostPort(wgconf.RelayAddr(p).String(), strconv.Itoa(enrolPort))
-			}
-		}
+		relayURL = "http://" + net.JoinHostPort(wgconf.RelayAddr(prefix).String(), strconv.Itoa(enrolPort))
 	}
 	if !bind.IsValid() || bind.IsUnspecified() {
 		return errors.New("expose: --bind must be a specific address; a wildcard would publish on every interface")
@@ -490,8 +489,12 @@ func cmdExpose(ctx context.Context, env Env, args []string) error {
 		defer cancel()
 		announce(ctx, nil)
 	}()
+	aspire := env.Aspire
+	if aspire == "" {
+		aspire = "aspire"
+	}
 	for {
-		out, err := env.Runner.Run("", "aspire", cmd...)
+		out, err := env.Runner.Run("", aspire, cmd...)
 		var eps []discover.Endpoint
 		if err == nil {
 			eps, err = discover.Parse([]byte(out))

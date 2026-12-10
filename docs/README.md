@@ -87,7 +87,7 @@ Any number of servers and consumers can join one relay.
 | `wg`, `wg-quick` (wireguard-tools) | all three | Used for key generation, bringing the tunnel up/down and `status`. |
 | `nft` (nftables) | relay | Installs the firewall rules. |
 | `bash` | relay | Used to reload peers without dropping tunnels. |
-| `aspire` CLI | server | Used by `expose` to read the AppHost's state. |
+| `aspire` CLI | server | Used by `expose` to read the AppHost's state. On Linux `~/.aspire/bin/aspire` is used if present, otherwise `aspire` from `PATH`. |
 
 Install WireGuard tools with your package manager, for example `sudo dnf install wireguard-tools nftables` (Fedora) or `sudo apt install wireguard-tools nftables` (Debian/Ubuntu).
 
@@ -111,7 +111,19 @@ Copy the binary to each host, for example with `scp ./aspire-wg user@host:.local
 
 ## Privileges
 
-`wg-quick` and `wg` need root (or `CAP_NET_ADMIN`), and the state directory `/etc/aspire-wg` is root-owned by default. Run `init`, `invite`, `serve`, `revoke`, `up`, `down`, `status` and `join` with `sudo`, **or** set `ASPIRE_WG_DIR` to a directory you own. If you use `sudo`, remember that the `aspire` CLI for `expose` should normally run as *your* user (see [server setup](#setting-up-the-server-the-developer-machine)).
+`wg-quick` and `wg` need root (or `CAP_NET_ADMIN`), and the state directory `/etc/aspire-wg` is root-owned by default.
+
+| Command | With the default directory | With `ASPIRE_WG_DIR` set to a directory you own |
+|---|---|---|
+| `init`, `invite`, `join` | `sudo` | no root |
+| `up`, `down`, `status`, `serve`, `revoke` | `sudo` | still `sudo` |
+| `expose` | no root | no root |
+
+`ASPIRE_WG_DIR` only changes where the files are. Creating the interface, reading its status, reloading peers and applying the firewall still need root. `sudo` normally drops environment variables, so pass it explicitly: `sudo ASPIRE_WG_DIR="$HOME/.aspire-wg" aspire-wg up`.
+
+> **Warning:** `wg-quick` runs the `PostUp` and `PostDown` commands in `wg0.conf` as root. If your own user can change that file, so can any program running as you, and it gets root the next time you run `sudo aspire-wg up` or `down`. Keep the default root-owned directory on any machine where that matters, and do not give your user ownership of `/etc/aspire-wg`.
+
+Run `expose` without `sudo`, as the user who runs the AppHost (see [server setup](#setting-up-the-server-the-developer-machine)).
 
 ## Network requirements
 
@@ -241,6 +253,7 @@ What happens:
 3. The relay replies with your address, the subnet and its endpoint.
 4. If `--relay-key` or `--mode` does not match what the relay answered, **nothing is written** and the command fails.
 5. `private.key` and `wg0.conf` are written to `/etc/aspire-wg` (mode `0600`).
+6. On a server, the VPN address is also written to `vpn-address` (mode `0644`), and the directory is made searchable (not listable) by other users, so that `expose` can run without root.
 
 ```
 joined as dev-anna (server) with address 10.88.0.2
@@ -287,7 +300,8 @@ Options:
 
 - `--apphost PATH`: the AppHost file or directory, if `aspire` cannot find it from the working directory.
 - `--interval 5s`: polling interval.
-- `--bind ADDR`: listen on a specific address instead of the VPN address from `wg0.conf`. Must be a specific address; wildcards (`0.0.0.0`, `::`) are refused.
+- `--bind ADDR`: listen on a specific address instead of this machine's VPN address. Must be a specific address; wildcards (`0.0.0.0`, `::`) are refused.
+- `--relay URL`: where to announce the exposed ports (default `http://<relay VPN address>:51821`).
 
 Behaviour to know:
 
@@ -295,7 +309,9 @@ Behaviour to know:
 - A port that cannot be bound is reported as `NOT exposed` with the reason.
 - Only resource name, scheme and port are kept from the describe output. URLs, tokens and environment variables are never read or printed.
 - The tunnel must be up first, because the VPN address has to exist locally to be bound.
-- Run `expose` in the directory of the AppHost, or pass `--apphost`. Run it as your normal user if your `aspire` CLI and Podman are per-user; this needs read access to `wg0.conf` (or pass `--bind 10.88.0.2` explicitly, which avoids reading it).
+- Run `expose` in the directory of the AppHost, or pass `--apphost`.
+- Run it as the user who runs the AppHost, without `sudo`. It takes the addresses from `vpn-address`, so it needs no access to `wg0.conf` or the private key. Do not give your user ownership of `/etc/aspire-wg`: `wg-quick` runs the `PostUp` commands in `wg0.conf` as root.
+- A server that joined with an earlier version has no `vpn-address` file. Pass both addresses, `aspire-wg expose --bind 10.88.0.2 --relay http://10.88.0.1:51821` (use your own), or join again with a new invite.
 - Stop it with Ctrl+C. Forwards are closed.
 
 Tell the tester the printed URLs.
@@ -365,7 +381,7 @@ aspire-wg init intermediate --endpoint host:port [--subnet CIDR] [--ports 5000,1
 aspire-wg invite --role server|consumer [--ttl 15m] [--url http://host:51821]
 aspire-wg serve [--listen :51821]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
-aspire-wg expose [--apphost PATH] [--interval 5s] [--bind ADDR]
+aspire-wg expose [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
 aspire-wg revoke <name>
 aspire-wg up | down | status
 ```
@@ -389,10 +405,11 @@ State lives in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`):
 |---|---|---|
 | `private.key` | all | This machine's WireGuard private key. Never copy it. |
 | `wg0.conf` | all | Generated WireGuard configuration. Rewritten by the relay when peers change. |
+| `vpn-address` | server | This machine's VPN address and mask. Not secret. |
 | `network.json` | relay | Subnet, endpoint, listen port, relay public key, allowed ports. |
 | `state.json` | relay | Peers and hashed invites (file-locked). |
 
-All files are written with mode `0600`.
+All files are written with mode `0600`, except `vpn-address` (`0644`).
 
 ---
 
@@ -418,7 +435,7 @@ All files are written with mode `0600`.
 | `status` shows `no handshake` | UDP 51820 is blocked, the endpoint is wrong, or `up` has not been run on the relay. |
 | Consumer cannot open a URL | Is `expose` running? Is the port in the relay's `--ports` list? `status` on both sides should show recent handshakes. |
 | `expose: --bind must be a specific address` | Wildcards are refused on purpose. |
-| `expose: no VPN configuration` | Run `join` first, or pass `--bind <vpn address>`. |
+| `expose: no VPN address` | Run `join` first. If this server joined with an earlier version, pass `--bind <vpn address>` and `--relay http://<relay VPN address>:51821`. |
 | `warning: could not read AppHost state` | `aspire describe` failed (AppHost not running, or wrong directory). Existing forwards are kept; pass `--apphost`. |
 | `port N NOT exposed` | The port is already in use on the VPN address. |
 | Browser warns on `https` | Certificate is for `localhost`; accept it for development. |

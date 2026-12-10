@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"time"
 
@@ -50,8 +51,9 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	home, _ := os.UserHomeDir() // without a home, aspire is looked up on PATH
 	env := cli.Env{
-		Dir: dir, Runner: execRunner{}, Out: os.Stdout, Now: time.Now, Rand: rand.Reader,
+		Dir: dir, Runner: execRunner{}, Aspire: cli.AspireCommand(runtime.GOOS, home), Out: os.Stdout, Now: time.Now, Rand: rand.Reader,
 		NewForwarder:  func(b netip.Addr) (cli.Forwarder, error) { return forward.New(b) },
 		Sleep:         sleep,
 		AnnouncePorts: enroll.AnnouncePorts,

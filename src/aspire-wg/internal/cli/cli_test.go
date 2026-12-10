@@ -376,13 +376,14 @@ type describeRunner struct {
 	}
 	polls int
 	args  []string
+	name  string
 }
 
 func (d *describeRunner) Run(stdin, name string, args ...string) (string, error) {
-	if name != "aspire" {
+	if filepath.Base(name) != "aspire" {
 		return d.fakeRunner.Run(stdin, name, args...)
 	}
-	d.args = args
+	d.name, d.args = name, args
 	i := d.polls
 	if i >= len(d.script) {
 		i = len(d.script) - 1
