@@ -14,11 +14,26 @@ func sudoDenied(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "/sudo: Permission denied")
 }
 
-// explainTunnel adds the commands to run by hand when `up` or `down` could not
-// get root. Other errors are returned unchanged. aspire-wg itself never raises
+// configDenied reports that wg-quick was not allowed to read our
+// configuration. The same AppArmor profile does that even to root.
+func (e Env) configDenied(err error) bool {
+	return err != nil && strings.Contains(err.Error(), e.path(iface+".conf")+": Permission denied")
+}
+
+// explainTunnel adds the commands to run by hand when AppArmor stopped `up` or
+// `down`. Other errors are returned unchanged. aspire-wg itself never raises
 // its privileges.
 func (e Env) explainTunnel(command string, err error) error {
-	if !sudoDenied(err) {
+	why := "wg-quick is not allowed to run sudo here"
+	switch {
+	case sudoDenied(err):
+	case e.configDenied(err):
+		why = "wg-quick is not allowed to read this configuration here, even as root"
+		// The relay rewrites its configuration, so a copy would go stale.
+		if exists(e.path("network.json")) {
+			return fmt.Errorf("%w\n\n%s (Ubuntu confines it with AppArmor). See the Ubuntu section of the README", err, why)
+		}
+	default:
 		return err
 	}
 	run := "  sudo wg-quick down " + iface
@@ -26,7 +41,7 @@ func (e Env) explainTunnel(command string, err error) error {
 		run = fmt.Sprintf("  sudo install -m 600 %s /etc/wireguard/%s.conf   (replaces that file if it exists)\n  sudo wg-quick up %s",
 			shellQuote(e.path(iface+".conf")), iface, iface)
 	}
-	return fmt.Errorf("%w\n\nwg-quick is not allowed to run sudo here (Ubuntu confines it with AppArmor). Run:\n%s", err, run)
+	return fmt.Errorf("%w\n\n%s (Ubuntu confines it with AppArmor). Run:\n%s", err, why, run)
 }
 
 // explainStatus says how to see the tunnel when we may not read it.

@@ -78,7 +78,7 @@ func (e Env) takeDown(conf string) error {
 	}
 	_, err := e.Runner.Run("", "wg-quick", "down", conf)
 	if err != nil && !(mac && strings.Contains(err.Error(), "is not a WireGuard interface")) {
-		if sudoDenied(err) {
+		if sudoDenied(err) || e.configDenied(err) {
 			return fmt.Errorf("--reset: could not take the tunnel down: %w\nthen run --reset again", e.explainTunnel("down", err))
 		}
 		return fmt.Errorf("--reset: could not take the tunnel down: %w", err)
