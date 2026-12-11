@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -71,5 +72,43 @@ func TestOtherFailuresGetNoSudoAdvice(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "sudo wg") {
 			t.Errorf("%s: %v", command, err)
 		}
+	}
+}
+
+// failToRead is failWith for wg-quick being refused our configuration, which
+// AppArmor does even to root.
+func failToRead(t *testing.T, command string, relay bool) (Env, error) {
+	t.Helper()
+	env, r := resetEnv(t, "wg0", "wg0.conf")
+	if relay {
+		os.WriteFile(env.path("network.json"), []byte("{}"), 0o600)
+	}
+	r.fail = map[string]error{"wg-quick": errors.New("wg-quick up: exit status 1: /usr/bin/wg-quick: line 40: " + env.path("wg0.conf") + ": Permission denied")}
+	return env, Run(context.Background(), env, []string{command})
+}
+
+func TestUpAndDownExplainWhatToRunWhenWgQuickMayNotReadTheConfig(t *testing.T) {
+	env, err := failToRead(t, "up", false)
+	wantInError(t, err, "line 40", "AppArmor",
+		"sudo install -m 600 '"+env.path("wg0.conf")+"' /etc/wireguard/wg0.conf",
+		"sudo wg-quick up wg0")
+	_, err = failToRead(t, "down", false)
+	wantInError(t, err, "sudo wg-quick down wg0")
+}
+
+func TestResetExplainsWhatToRunWhenWgQuickMayNotReadTheConfig(t *testing.T) {
+	env, err := failToRead(t, "--reset", false)
+	wantInError(t, err, "sudo wg-quick down wg0", "--reset again")
+	if !exists(env.path("wg0.conf")) {
+		t.Error("configuration removed")
+	}
+}
+
+// A copy of the relay's config would go stale at the next invite or revoke.
+func TestRelayIsNotToldToCopyItsConfig(t *testing.T) {
+	_, err := failToRead(t, "up", true)
+	wantInError(t, err, "AppArmor", "README")
+	if strings.Contains(err.Error(), "sudo install") {
+		t.Errorf("relay told to copy:\n%v", err)
 	}
 }
