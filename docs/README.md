@@ -111,19 +111,96 @@ Copy the binary to each host, for example with `scp ./aspire-wg user@host:.local
 
 ## Privileges
 
-`wg-quick` and `wg` need root (or `CAP_NET_ADMIN`), and the state directory `/etc/aspire-wg` is root-owned by default.
+How you run `aspire-wg` depends on the machine:
 
-| Command | With the default directory | With `ASPIRE_WG_DIR` set to a directory you own |
-|---|---|---|
-| `init`, `invite`, `join` | `sudo` | no root |
-| `up`, `down`, `status`, `serve`, `revoke` | `sudo` | still `sudo` |
-| `expose` | no root | no root |
+- **Server and consumer**: keep the state in your own directory with `ASPIRE_WG_DIR` and run `aspire-wg` **without `sudo`**.
+- **Relay**: use `sudo` and the default directory `/etc/aspire-wg`.
 
-`ASPIRE_WG_DIR` only changes where the files are. Creating the interface, reading its status, reloading peers and applying the firewall still need root. `sudo` normally drops environment variables, so pass it explicitly: `sudo ASPIRE_WG_DIR="$HOME/.aspire-wg" aspire-wg up`.
+### Server and consumer: set `ASPIRE_WG_DIR`
 
-> **Warning:** `wg-quick` runs the `PostUp` and `PostDown` commands in `wg0.conf` as root. If your own user can change that file, so can any program running as you, and it gets root the next time you run `sudo aspire-wg up` or `down`. Keep the default root-owned directory on any machine where that matters, and do not give your user ownership of `/etc/aspire-wg`.
+Set it once, before `join`, in your shell profile (`~/.bashrc`, or `~/.zshrc` for zsh):
 
-Run `expose` without `sudo`, as the user who runs the AppHost (see [server setup](#setting-up-the-server-the-developer-machine)).
+```bash
+echo 'export ASPIRE_WG_DIR="$HOME/.aspire-wg"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+Every `aspire-wg` command must see the same value, including `expose` in another terminal. `join` creates the directory.
+
+| Command | How to run it |
+|---|---|
+| `join`, `expose` | no root |
+| `up`, `down`, `--reset` | no `sudo` in front; `wg-quick` calls `sudo` itself and asks for your password |
+| status of the tunnel | `sudo wg show` |
+
+Creating the interface still needs root, so `up` and `down` need a user who may use `sudo`, in a terminal where it can ask for the password. `aspire-wg status` reads the interface without raising its privileges, so it fails with `Operation not permitted` and tells you to run `sudo wg show`.
+
+> **Warning:** `wg-quick` runs the `PostUp` and `PostDown` commands in `wg0.conf` as root. With the file in your own directory, any program running as you can change it and get root the next time you run `aspire-wg up` or `down`. If that matters on a machine, leave `ASPIRE_WG_DIR` unset and use `sudo` as on the relay. Do not give your user ownership of `/etc/aspire-wg`.
+
+### Ubuntu: bring the tunnel up with `wg-quick`
+
+Ubuntu confines `wg-quick` with an AppArmor profile, `/etc/apparmor.d/wg-quick` (seen on 26.10). It does not let `wg-quick` run `sudo` or use a config outside `/etc/wireguard/`, so `aspire-wg up` and `down` fail on a server or consumer:
+
+```
+/usr/bin/wg-quick: line 86: /usr/bin/sudo: Permission denied
+```
+
+When this happens, `up`, `down` and `--reset` print the commands to run instead. `sudo aspire-wg up` does not help. `join` and `expose` still work as described, without `sudo`. For the tunnel, copy the config to `/etc/wireguard/` and use `wg-quick` directly:
+
+```bash
+sudo ls /etc/wireguard      # check that wg0.conf is not already there
+sudo install -m 600 "$ASPIRE_WG_DIR/wg0.conf" /etc/wireguard/wg0.conf
+sudo wg-quick up wg0
+sudo wg show
+```
+
+| Task | Ubuntu command |
+|---|---|
+| Bring the tunnel up | `sudo wg-quick up wg0` |
+| Take the tunnel down | `sudo wg-quick down wg0` |
+| Join again | take the tunnel down, `aspire-wg --reset`, `join`, then copy the new config |
+| Remove the configuration | take the tunnel down, `aspire-wg --reset`, then `sudo rm /etc/wireguard/wg0.conf` |
+
+Take the tunnel down before `--reset`: `--reset` cannot do it here, and it deletes nothing if that fails. It also does not delete the copy in `/etc/wireguard/`.
+
+The copy is owned by root, so programs running as you cannot change what `wg-quick` runs. Check the file before copying it again; it should contain no `PostUp` or `PostDown` lines.
+
+### macOS: install a newer bash
+
+macOS ships bash 3.2, and `wg-quick` needs bash 4 or newer:
+
+```
+wg-quick: Version mismatch: bash 3 detected, when bash 4+ required
+```
+
+Install bash and the WireGuard tools with [Homebrew](https://brew.sh):
+
+```bash
+brew install bash wireguard-tools
+which -a bash       # the Homebrew one must be listed first
+bash --version      # 4 or newer
+```
+
+`wg-quick` runs with the first `bash` on your `PATH`. If `/bin/bash` comes first, put Homebrew ahead of it. You do not need to change your login shell:
+
+```bash
+echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile    # Intel Mac: /usr/local/bin/brew
+source ~/.zprofile
+```
+
+Other differences on macOS:
+
+- The interface is called `utunN`, not `wg0`. Check the tunnel with `sudo wg show`.
+- Set `ASPIRE_WG_DIR` in `~/.zshrc`.
+- `--reset` always runs `wg-quick down`, so it asks for your password even if the tunnel is already down.
+
+### Moving from `/etc/aspire-wg`
+
+If a server or consumer already joined with `sudo`, remove that configuration first, revoke the old name on the relay, and join again with a new invite:
+
+```bash
+sudo aspire-wg --reset     # sudo does not pass ASPIRE_WG_DIR on, so this resets /etc/aspire-wg
+```
 
 ## Network requirements
 
@@ -236,10 +313,10 @@ The server is the machine running the Aspire AppHost.
 
 ## 1. Join the VPN
 
-Run the command printed by `invite --role server`, filling in a name:
+First [set `ASPIRE_WG_DIR`](#server-and-consumer-set-aspire_wg_dir). Then run the command printed by `invite --role server`, filling in a name, without `sudo`:
 
 ```bash
-sudo aspire-wg join <TOKEN> \
+aspire-wg join <TOKEN> \
   --relay http://relay.example.com:51821 \
   --relay-key <RELAY_PUBLIC_KEY> \
   --name dev-anna \
@@ -252,7 +329,7 @@ What happens:
 2. The public key and name are sent to the relay together with the token.
 3. The relay replies with your address, the subnet and its endpoint.
 4. If `--relay-key` or `--mode` does not match what the relay answered, **nothing is written** and the command fails.
-5. `private.key` and `wg0.conf` are written to `/etc/aspire-wg` (mode `0600`).
+5. `private.key` and `wg0.conf` are written to `$ASPIRE_WG_DIR` (mode `0600`).
 6. On a server, the VPN address is also written to `vpn-address` (mode `0644`), and the directory is made searchable (not listable) by other users, so that `expose` can run without root.
 
 ```
@@ -260,14 +337,16 @@ joined as dev-anna (server) with address 10.88.0.2
 bring the tunnel up with: aspire-wg up
 ```
 
-`join` refuses to overwrite an existing `wg0.conf`. To re-join, run `sudo aspire-wg --reset` and use a fresh invite.
+`join` refuses to overwrite an existing `wg0.conf`. To re-join, run `aspire-wg --reset` and use a fresh invite.
 
 ## 2. Bring the tunnel up
 
 ```bash
-sudo aspire-wg up
-sudo aspire-wg status
+aspire-wg up      # wg-quick asks for your sudo password
+sudo wg show
 ```
+
+On Ubuntu, [use `wg-quick` instead](#ubuntu-bring-the-tunnel-up-with-wg-quick).
 
 Expect a recent handshake with the relay. The tunnel persists until `aspire-wg down`.
 
@@ -310,7 +389,7 @@ Behaviour to know:
 - Only resource name, scheme and port are kept from the describe output. URLs, tokens and environment variables are never read or printed.
 - The tunnel must be up first, because the VPN address has to exist locally to be bound.
 - Run `expose` in the directory of the AppHost, or pass `--apphost`.
-- Run it as the user who runs the AppHost, without `sudo`. It takes the addresses from `vpn-address`, so it needs no access to `wg0.conf` or the private key. Do not give your user ownership of `/etc/aspire-wg`: `wg-quick` runs the `PostUp` commands in `wg0.conf` as root.
+- Run it as the user who runs the AppHost, without `sudo`. It needs the same `ASPIRE_WG_DIR` as `join`.
 - A server that joined with an earlier version has no `vpn-address` file. Pass both addresses, `aspire-wg expose --bind 10.88.0.2 --relay http://10.88.0.1:51821` (use your own), or join again with a new invite.
 - Stop it with Ctrl+C. Forwards are closed.
 
@@ -322,18 +401,20 @@ Tell the tester the printed URLs.
 
 ## 1. Join the VPN
 
-Run the command printed by `invite --role consumer`:
+First [set `ASPIRE_WG_DIR`](#server-and-consumer-set-aspire_wg_dir). Then run the command printed by `invite --role consumer`, without `sudo`:
 
 ```bash
-sudo aspire-wg join <TOKEN> \
+aspire-wg join <TOKEN> \
   --relay http://relay.example.com:51821 \
   --relay-key <RELAY_PUBLIC_KEY> \
   --name tester-bo \
   --mode consumer
 
-sudo aspire-wg up
-sudo aspire-wg status
+aspire-wg up      # wg-quick asks for your sudo password
+sudo wg show
 ```
+
+On Ubuntu, replace `aspire-wg up` with [the `wg-quick` steps](#ubuntu-bring-the-tunnel-up-with-wg-quick).
 
 ## 2. Open the application
 
@@ -346,18 +427,21 @@ For `https` endpoints the certificate is issued for `localhost`, so the browser 
 ## 3. Leave
 
 ```bash
-sudo aspire-wg down
+aspire-wg down
 ```
 
 ---
 
 # Day-to-day operation
 
+On an Ubuntu server or consumer, use [`sudo wg-quick up wg0` and `down wg0`](#ubuntu-bring-the-tunnel-up-with-wg-quick) in place of `aspire-wg up` and `down`.
+
 | Task | Where | Command |
 |---|---|---|
-| Start working | dev machine | `sudo aspire-wg up`, `ASPIRE_CONTAINER_RUNTIME=podman aspire run --detach`, `aspire-wg expose` |
-| Check connectivity | any | `sudo aspire-wg status` |
-| Stop sharing | dev machine | Ctrl+C `expose`, `aspire stop`, `sudo aspire-wg down` |
+| Start working | dev machine | `aspire-wg up`, `ASPIRE_CONTAINER_RUNTIME=podman aspire run --detach`, `aspire-wg expose` |
+| Check connectivity | server, consumer | `sudo wg show` |
+| Check connectivity | relay | `sudo aspire-wg status` |
+| Stop sharing | dev machine | Ctrl+C `expose`, `aspire stop`, `aspire-wg down` |
 | Add a tester | relay | `sudo aspire-wg invite --role consumer` |
 | Remove a tester | relay | `sudo aspire-wg revoke <name>` |
 | Restrict ports | relay | Chosen at `init` only; there is no command to change it (see [limitations](#limitations-and-open-questions)) |
@@ -401,7 +485,7 @@ aspire-wg --reset
 
 # Files and environment
 
-State lives in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`):
+State lives in `/etc/aspire-wg` on the relay, and in the directory named by `ASPIRE_WG_DIR` on servers and consumers (see [Privileges](#privileges)):
 
 | File | On | Content |
 |---|---|---|
@@ -416,14 +500,15 @@ All files are written with mode `0600`, except `vpn-address` (`0644`).
 ## Removing the configuration
 
 ```bash
-sudo aspire-wg --reset
+aspire-wg --reset          # server, consumer
+sudo aspire-wg --reset     # relay
 ```
 
 `--reset` takes the tunnel down if it is up, then deletes the files above, including temporary and lock files, and the directory itself. It **does not ask for confirmation** and cannot be undone.
 
 - A directory that holds other files is kept, and so are those files.
 - If the tunnel cannot be taken down, nothing is deleted.
-- If you set `ASPIRE_WG_DIR`, pass it through `sudo`, or the default directory is reset instead.
+- On a server or consumer, run it without `sudo`: `sudo` drops `ASPIRE_WG_DIR`, so the default directory would be reset instead.
 - On a server or consumer, the relay still lists the machine: run `sudo aspire-wg revoke <name>` there. Join again with a new invite.
 - On the relay, it deletes the relay's keys and peer list. Every machine has to be enrolled again.
 - Stop `serve` and `expose` first. The binary and the Aspire installation are not touched.
@@ -449,6 +534,10 @@ sudo aspire-wg --reset
 | `join: invite is for role "x", not "y"` | Wrong invite for this machine. Ask for a new one with the right `--role`. |
 | `join` fails with an invalid/expired token | Tokens are single-use and expire (default 15 min). Issue a new one. |
 | `join: ... wg0.conf already exists` | This machine already joined. `down` and remove the old config deliberately, then re-join. |
+| `wg-quick`: `/usr/bin/sudo: Permission denied` | Ubuntu's AppArmor profile. See [Ubuntu](#ubuntu-bring-the-tunnel-up-with-wg-quick). |
+| `wg-quick: Version mismatch: bash 3 detected` | macOS ships an old bash. See [macOS](#macos-install-a-newer-bash). |
+| `status`: `Operation not permitted` | On a server or consumer, use `sudo wg show`. |
+| `no configuration in /etc/aspire-wg (run init or join first)` | `ASPIRE_WG_DIR` is not set in this shell, or you ran the command with `sudo`. |
 | `status` shows `no handshake` | UDP 51820 is blocked, the endpoint is wrong, or `up` has not been run on the relay. |
 | Consumer cannot open a URL | Is `expose` running? Is the port in the relay's `--ports` list? `status` on both sides should show recent handshakes. |
 | `expose: --bind must be a specific address` | Wildcards are refused on purpose. |
@@ -463,7 +552,7 @@ Decisions recorded from the design phase, and what the tool does today:
 
 - **Relay function**: it forwards packets at the WireGuard level. HTTP termination (a reverse proxy with friendly hostnames and TLS) is a wanted extension and is **not implemented**; use the VPN addresses and ports.
 - **Multiple consumers and developers**: supported. Many servers and consumers can enrol on one relay; every consumer can reach every server (within `--ports`).
-- **Platforms**: the relay is Linux only. Clients rely on `wg` and `wg-quick`; only Linux has been described and tested here.
+- **Platforms**: the relay is Linux only. Clients rely on `wg` and `wg-quick`. Clients are described for Linux and macOS; the macOS steps have not been tested end to end.
 - **Hostnames**: a DNS record pointing to the relay's fixed IP is used for `--endpoint`. Names such as `dashboard.aspire.example` for services inside the VPN are not provided; use `/etc/hosts` on consumers if wanted.
 - **IPv4 only** subnets; TCP only for the `--ports` allow-list.
 - **Ports are set at `init`**: there is no command to change the allow-list afterwards.
