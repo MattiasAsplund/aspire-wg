@@ -48,9 +48,11 @@ type Env struct {
 	Runner Runner
 	// Aspire is the command that runs the Aspire CLI (empty: "aspire").
 	Aspire string
-	Out    io.Writer
-	Now    func() time.Time
-	Rand   io.Reader
+	// GOOS is the operating system, as in runtime.GOOS.
+	GOOS string
+	Out  io.Writer
+	Now  func() time.Time
+	Rand io.Reader
 
 	NewForwarder func(bind netip.Addr) (Forwarder, error)
 	Sleep        func(ctx context.Context, d time.Duration) error // returns ctx.Err() if cancelled
@@ -98,11 +100,11 @@ func Run(ctx context.Context, env Env, args []string) error {
 			return fmt.Errorf("no configuration in %s (run init or join first)", env.Dir)
 		}
 		_, err := env.Runner.Run("", "wg-quick", args[0], env.path(iface+".conf"))
-		return err
+		return env.explainTunnel(args[0], err)
 	case "status":
 		out, err := env.Runner.Run("", "wg", "show", iface, "dump")
 		if err != nil {
-			return err
+			return explainStatus(err)
 		}
 		fmt.Fprint(env.Out, FormatStatus(out, env.Now()))
 		return nil

@@ -32,14 +32,8 @@ func cmdReset(env Env, args []string) error {
 	// Once wg0.conf is gone `down` cannot work, so take the tunnel down first.
 	conf := env.path(iface + ".conf")
 	if exists(conf) {
-		up, err := env.Runner.Run("", "wg", "show", "interfaces")
-		if err != nil {
-			return fmt.Errorf("--reset: cannot tell whether the tunnel is up: %w", err)
-		}
-		if slices.Contains(strings.Fields(up), iface) {
-			if _, err := env.Runner.Run("", "wg-quick", "down", conf); err != nil {
-				return fmt.Errorf("--reset: could not take the tunnel down: %w", err)
-			}
+		if err := env.takeDown(conf); err != nil {
+			return err
 		}
 	}
 
@@ -65,5 +59,29 @@ func cmdReset(env Env, args []string) error {
 		return fmt.Errorf("--reset: %w", err)
 	}
 	fmt.Fprintf(env.Out, "configuration removed, including %s\n", env.Dir)
+	return nil
+}
+
+// takeDown brings the tunnel described by conf down, if it is up.
+func (e Env) takeDown(conf string) error {
+	// On macOS the interface is called utunN, and a user without root sees no
+	// interfaces at all. Ask wg-quick, which looks it up as root.
+	mac := e.GOOS == "darwin"
+	if !mac {
+		up, err := e.Runner.Run("", "wg", "show", "interfaces")
+		if err != nil {
+			return fmt.Errorf("--reset: cannot tell whether the tunnel is up: %w", err)
+		}
+		if !slices.Contains(strings.Fields(up), iface) {
+			return nil
+		}
+	}
+	_, err := e.Runner.Run("", "wg-quick", "down", conf)
+	if err != nil && !(mac && strings.Contains(err.Error(), "is not a WireGuard interface")) {
+		if sudoDenied(err) {
+			return fmt.Errorf("--reset: could not take the tunnel down: %w\nthen run --reset again", e.explainTunnel("down", err))
+		}
+		return fmt.Errorf("--reset: could not take the tunnel down: %w", err)
+	}
 	return nil
 }

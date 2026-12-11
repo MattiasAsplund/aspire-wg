@@ -126,3 +126,42 @@ func TestResetRefusesArgumentsAndAReadOnlyDirectory(t *testing.T) {
 		t.Errorf("read-only directory: err %v, calls %v", err, r.calls)
 	}
 }
+
+// On macOS the interface is called utunN, and a user without root sees no
+// interfaces at all, so the list cannot say whether the tunnel is up.
+func TestResetOnMacOSTakesTheTunnelDownWhateverTheInterfaceListSays(t *testing.T) {
+	for _, up := range []string{"", "utun4"} {
+		env, r := resetEnv(t, up, "wg0.conf")
+		env.GOOS = "darwin"
+		if err := reset(env); err != nil {
+			t.Fatal(err)
+		}
+		if !r.saw("wg-quick", "down") || exists(env.Dir) {
+			t.Errorf("interfaces %q: calls %v", up, r.calls)
+		}
+	}
+}
+
+func TestResetOnMacOSAcceptsATunnelThatIsAlreadyDown(t *testing.T) {
+	env, r := resetEnv(t, "", "wg0.conf")
+	env.GOOS = "darwin"
+	r.fail = map[string]error{"wg-quick": errors.New("wg-quick down: exit status 1: wg-quick: `wg0' is not a WireGuard interface")}
+	if err := reset(env); err != nil {
+		t.Fatal(err)
+	}
+	if exists(env.Dir) {
+		t.Error("configuration not removed")
+	}
+}
+
+func TestResetOnMacOSRemovesNothingIfTheTunnelCannotBeTakenDown(t *testing.T) {
+	env, r := resetEnv(t, "", "wg0.conf", "private.key")
+	env.GOOS = "darwin"
+	r.fail = map[string]error{"wg-quick": errors.New("sudo: a password is required")}
+	if err := reset(env); err == nil {
+		t.Error("no error")
+	}
+	if !exists(env.path("wg0.conf")) || !exists(env.path("private.key")) {
+		t.Error("files removed")
+	}
+}
