@@ -11,6 +11,16 @@ import (
 	"strings"
 )
 
+const (
+	// Interface is the name of the WireGuard interface.
+	Interface = "wg0"
+	// DefaultEnrolPort is the TCP port of the enrolment and announce endpoint.
+	DefaultEnrolPort = 51821
+	// sessionTimeout is how long a consumer keeps its access without using it,
+	// in nft's notation.
+	sessionTimeout = "1h"
+)
+
 type Role string
 
 const (
@@ -24,8 +34,7 @@ type Network struct {
 	Endpoint   string // relay host:port as seen by clients
 	ListenPort int    // relay UDP port
 	RelayKey   string // relay public key
-	Ports      []int  // TCP ports consumers may reach on servers; empty = all
-	AutoPorts  bool   // servers announce their ports; only those are reachable
+	EnrolPort  int    `json:",omitempty"` // TCP port of `serve`; 0 = DefaultEnrolPort
 }
 
 type Peer struct {
@@ -63,96 +72,84 @@ func RenderClient(privateKey string, addr netip.Addr, n Network) string {
 	return b.String()
 }
 
-func RenderRelay(privateKey string, n Network, peers []Peer) string {
+// RenderRelay returns the relay's wg-quick config: one peer per device, and the
+// firewall for members loaded before the interface exists. The firewall is
+// inline, not a file: Ubuntu's AppArmor profile lets nft under wg-quick talk to
+// the kernel but not read files.
+func RenderRelay(privateKey string, n Network, members []Member) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[Interface]\nPrivateKey = %s\nAddress = %s/%d\nListenPort = %d\n",
 		privateKey, RelayAddr(n.Subnet), n.Subnet.Bits(), n.ListenPort)
+	for _, statement := range firewall(n, members) {
+		fmt.Fprintf(&b, "PreUp = nft '%s'\n", statement)
+	}
 	b.WriteString("PostUp = sysctl -w net.ipv4.ip_forward=1\n")
-	for _, c := range firewall(n, peers) {
-		fmt.Fprintf(&b, "PostUp = %s\n", c)
-	}
 	b.WriteString("PostDown = nft delete table inet aspire_wg\n")
-	for _, p := range peers {
-		fmt.Fprintf(&b, "\n[Peer]\n# %s (%s)\nPublicKey = %s\nAllowedIPs = %s/32\n", p.Name, p.Role, p.PublicKey, p.Address)
+	seen := map[netip.Addr]bool{}
+	for _, m := range members {
+		if seen[m.Address] {
+			continue
+		}
+		seen[m.Address] = true
+		fmt.Fprintf(&b, "\n[Peer]\n# %s (%s)\nPublicKey = %s\nAllowedIPs = %s/32\n", m.Name, m.Role, m.PublicKey, m.Address)
 	}
 	return b.String()
 }
 
-// firewall returns nft commands: default drop on forward, replies allowed,
-// and consumers allowed to reach servers (optionally only on given TCP ports).
-func firewall(n Network, peers []Peer) []string {
-	cmds := []string{
-		"nft add table inet aspire_wg",
-		"nft add chain inet aspire_wg forward '{ type filter hook forward priority 0; policy drop; }'",
-		"nft add rule inet aspire_wg forward 'ct state established,related accept'",
-	}
-	for _, rule := range accessRules(n, peers) {
-		cmds = append(cmds, fmt.Sprintf("nft add rule inet aspire_wg forward '%s accept'", rule))
-	}
-	return cmds
+// FirewallScript returns an `nft -f` script that atomically makes the aspire_wg
+// table allow exactly what Access(members) grants.
+func FirewallScript(n Network, members []Member) string {
+	return strings.Join(firewall(n, members), "\n") + "\n"
 }
 
-// FirewallScript returns an `nft -f` script that atomically replaces the
-// aspire_wg table with the rules for the current peers. PostUp only runs when
-// the interface comes up, so the relay applies this after every peer change.
-func FirewallScript(n Network, peers []Peer) string {
-	var b strings.Builder
-	b.WriteString("table inet aspire_wg\ndelete table inet aspire_wg\n")
-	b.WriteString("table inet aspire_wg {\n\tchain forward {\n\t\ttype filter hook forward priority 0; policy drop;\n")
-	b.WriteString("\t\tct state established,related accept\n")
-	for _, rule := range accessRules(n, peers) {
-		fmt.Fprintf(&b, "\t\t%s accept\n", rule)
-	}
-	b.WriteString("\t}\n}\n")
-	return b.String()
-}
+// grantsPerStatement keeps each nft command line well below the system's limit.
+const grantsPerStatement = 500
 
-// accessRules are the matches allowing consumers to reach servers; none while
-// either role has no peers. In AutoPorts mode there is one rule per server,
-// limited to the ports that server announced (a server that announced none is
-// unreachable). Otherwise one rule covers all servers, limited to n.Ports if set.
-func accessRules(n Network, peers []Peer) []string {
-	var consumers, servers []string
-	var serverPeers []Peer
-	for _, p := range peers {
-		switch p.Role {
-		case RoleConsumer:
-			consumers = append(consumers, p.Address.String())
-		case RoleServer:
-			servers = append(servers, p.Address.String())
-			serverPeers = append(serverPeers, p)
+// firewall returns the nft statements, one per line, that bring the table up to
+// date from any earlier state. It flushes and refills rather than recreating the
+// table, so that other sets in it survive.
+//
+// Only traffic on the VPN interface is restricted. Between peers, packets pass
+// only for a grant and while the consumer has a session, replies included, so
+// withdrawing either also stops open connections. Every packet from a consumer
+// renews its session. The session set is declared but never flushed or filled
+// here. Peers may reach nothing on the relay itself but enrolment.
+func firewall(n Network, members []Member) []string {
+	enrol := n.EnrolPort
+	if enrol == 0 {
+		enrol = DefaultEnrolPort
+	}
+	const table = "inet aspire_wg"
+	out := []string{
+		"table " + table + " { set access { type ipv4_addr . ipv4_addr . inet_service; }; " +
+			"set session { type ipv4_addr; flags dynamic, timeout; timeout " + sessionTimeout + "; }; " +
+			"chain forward { type filter hook forward priority 0; policy accept; }; chain peers { }; " +
+			"chain input { type filter hook input priority 0; policy accept; }; }",
+		"flush chain " + table + " forward",
+		"flush chain " + table + " peers",
+		"flush chain " + table + " input",
+		"flush set " + table + " access",
+	}
+	rule := func(chain, rule string) { out = append(out, "add rule "+table+" "+chain+" "+rule) }
+	on := func(dir string) string { return dir + ` "` + Interface + `"` }
+	rule("forward", on("iifname")+" "+on("oifname")+" jump peers")
+	rule("forward", on("iifname")+" drop")
+	rule("forward", on("oifname")+" drop")
+	rule("peers", "ip saddr . ip daddr . tcp dport @access ip saddr @session update @session { ip saddr timeout "+sessionTimeout+" } accept")
+	rule("peers", "ip daddr . ip saddr . tcp sport @access ip daddr @session ct state established accept")
+	rule("peers", "drop")
+	rule("input", on("iifname")+" ct state established,related accept")
+	rule("input", on("iifname")+" tcp dport "+strconv.Itoa(enrol)+" accept")
+	rule("input", on("iifname")+" icmp type echo-request accept")
+	rule("input", on("iifname")+" drop")
+	for grants := range slices.Chunk(Access(members), grantsPerStatement) {
+		elements := make([]string, len(grants))
+		for i, g := range grants {
+			elements[i] = fmt.Sprintf("%s . %s . %d", g.Consumer, g.Server, g.Port)
 		}
+		out = append(out, "add element "+table+" access { "+strings.Join(elements, ", ")+" }")
 	}
-	if len(consumers) == 0 || len(servers) == 0 {
-		return nil
-	}
-	from := fmt.Sprintf("ip saddr { %s }", strings.Join(consumers, ", "))
-	if n.AutoPorts {
-		var rules []string
-		for _, s := range serverPeers {
-			if len(s.Ports) == 0 {
-				continue
-			}
-			rules = append(rules, fmt.Sprintf("%s ip daddr %s%s", from, s.Address, dports(s.Ports)))
-		}
-		return rules
-	}
-	return []string{fmt.Sprintf("%s ip daddr { %s }%s", from, strings.Join(servers, ", "), dports(n.Ports))}
-}
-
-// dports renders " tcp dport { a, b }" for the sorted, deduplicated ports, or "" for none.
-func dports(ports []int) string {
-	if len(ports) == 0 {
-		return ""
-	}
-	sorted := slices.Clone(ports)
-	slices.Sort(sorted)
-	sorted = slices.Compact(sorted)
-	strs := make([]string, len(sorted))
-	for i, p := range sorted {
-		strs[i] = strconv.Itoa(p)
-	}
-	return fmt.Sprintf(" tcp dport { %s }", strings.Join(strs, ", "))
+	return out
 }
 
 // ParseAddress returns the interface address from a wg-quick config.
@@ -182,4 +179,30 @@ func ParsePrefix(conf string) (netip.Prefix, error) {
 		}
 	}
 	return netip.Prefix{}, errors.New("wgconf: no Address in [Interface]")
+}
+
+// ParseRelayKey returns the relay's public key from a client config.
+func ParseRelayKey(conf string) (string, error) {
+	inPeer := false
+	for _, line := range strings.Split(conf, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "["):
+			inPeer = strings.EqualFold(line, "[Peer]")
+		case inPeer:
+			k, v, ok := strings.Cut(line, "=")
+			if ok && strings.TrimSpace(k) == "PublicKey" && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v), nil
+			}
+		}
+	}
+	return "", errors.New("wgconf: no PublicKey in [Peer]")
+}
+
+// SessionScript returns an `nft -f` script that gives the consumer a full
+// session, whether or not it has one. Deleting needs the element to exist, so it
+// is added first; re-adding restarts the clock on every version of nft.
+func SessionScript(consumer netip.Addr) string {
+	element := " element inet aspire_wg session { " + consumer.String() + " }\n"
+	return "add" + element + "delete" + element + "add" + element
 }

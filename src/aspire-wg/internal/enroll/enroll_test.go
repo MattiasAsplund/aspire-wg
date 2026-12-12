@@ -43,20 +43,20 @@ func setup(t *testing.T) (*httptest.Server, *relay.Store, *int) {
 		t.Fatal(err)
 	}
 	calls := 0
-	srv := httptest.NewServer(Handler(st, net1, func() error { calls++; return nil }))
+	srv := httptest.NewServer(Handler(st, net1, func() error { calls++; return nil }, noSession))
 	t.Cleanup(srv.Close)
 	return srv, st, &calls
 }
 
 func TestJoinSuccess(t *testing.T) {
 	srv, st, calls := setup(t)
-	tok, _ := st.Invite(wgconf.RoleServer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	resp, err := Join(context.Background(), srv.URL, JoinRequest{Token: tok, Name: "dev", PublicKey: key(1)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := JoinResponse{Address: "10.88.0.2", Role: wgconf.RoleServer, Subnet: "10.88.0.0/24",
-		Endpoint: "relay.example.com:51820", RelayPublicKey: "RELAYPUB="}
+		Endpoint: "relay.example.com:51820", RelayPublicKey: "RELAYPUB=", RelayID: home(st)}
 	if resp != want {
 		t.Fatalf("got %+v want %+v", resp, want)
 	}
@@ -77,7 +77,7 @@ func post(t *testing.T, url, body string) *http.Response {
 
 func TestStatusCodes(t *testing.T) {
 	srv, st, calls := setup(t)
-	tok, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	good := `{"token":"` + tok + `","name":"biz","public_key":"` + key(2) + `"}`
 
 	cases := []struct {
@@ -105,8 +105,8 @@ func TestStatusCodes(t *testing.T) {
 
 func TestDuplicateNameIs409(t *testing.T) {
 	srv, st, _ := setup(t)
-	t1, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
-	t2, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	t1, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
+	t2, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	post(t, srv.URL, `{"token":"`+t1+`","name":"a","public_key":"`+key(1)+`"}`)
 	if got := post(t, srv.URL, `{"token":"`+t2+`","name":"a","public_key":"`+key(2)+`"}`).StatusCode; got != 409 {
 		t.Fatalf("got %d", got)
@@ -128,9 +128,9 @@ func TestMethodAndPath(t *testing.T) {
 func TestOnChangeFailureIs500ButPeerIsRegistered(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
-	srv := httptest.NewServer(Handler(st, net1, func() error { return errors.New("wg down") }))
+	srv := httptest.NewServer(Handler(st, net1, func() error { return errors.New("wg down") }, noSession))
 	defer srv.Close()
-	tok, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	if got := post(t, srv.URL, `{"token":"`+tok+`","name":"a","public_key":"`+key(1)+`"}`).StatusCode; got != 500 {
 		t.Fatalf("got %d", got)
 	}
@@ -161,12 +161,12 @@ func autoSetup(t *testing.T) (http.Handler, *relay.Store, *int, wgconf.Peer, wgc
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
 	calls := 0
-	h := Handler(st, net1, func() error { calls++; return nil })
-	t1, _ := st.Invite(wgconf.RoleServer, time.Hour)
+	h := Handler(st, net1, func() error { calls++; return nil }, noSession)
+	t1, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	srv, _ := st.Redeem(t1, "dev", key(1))
-	t2, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	t2, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	con, _ := st.Redeem(t2, "biz", key(2))
-	return h, st, &calls, srv, con
+	return h, st, &calls, srv.Peer, con.Peer
 }
 
 func TestServerAnnouncesPortsAndRelayReloadsOnChangeOnly(t *testing.T) {
@@ -175,7 +175,7 @@ func TestServerAnnouncesPortsAndRelayReloadsOnChangeOnly(t *testing.T) {
 	if w := announce(h, remote, `{"ports":[43121,5000]}`); w.Code != 200 {
 		t.Fatalf("got %d: %s", w.Code, w.Body)
 	}
-	if got := st.Peers()[0].Ports; len(got) != 2 || got[0] != 5000 || got[1] != 43121 {
+	if got := st.Members(home(st))[0].Ports; len(got) != 2 || got[0] != 5000 || got[1] != 43121 {
 		t.Fatalf("stored %v", got)
 	}
 	before := *calls
@@ -186,8 +186,8 @@ func TestServerAnnouncesPortsAndRelayReloadsOnChangeOnly(t *testing.T) {
 		t.Error("an unchanged announcement must not reload the relay")
 	}
 	announce(h, remote, `{"ports":[]}`)
-	if *calls != before+1 || len(st.Peers()[0].Ports) != 0 {
-		t.Errorf("clearing ports: calls=%d ports=%v", *calls, st.Peers()[0].Ports)
+	if *calls != before+1 || len(st.Members(home(st))[0].Ports) != 0 {
+		t.Errorf("clearing ports: calls=%d ports=%v", *calls, st.Members(home(st))[0].Ports)
 	}
 }
 
@@ -211,7 +211,7 @@ func TestAnnounceIsRefusedForConsumersStrangersAndGarbage(t *testing.T) {
 			t.Errorf("%s: got %d want %d", name, w.Code, c.want)
 		}
 	}
-	if *calls != 0 || len(st.Peers()[0].Ports)+len(st.Peers()[1].Ports) != 0 {
+	if *calls != 0 || len(st.Members(home(st))[0].Ports)+len(st.Members(home(st))[1].Ports) != 0 {
 		t.Errorf("a refused announcement changed state (calls=%d)", *calls)
 	}
 }
@@ -227,7 +227,7 @@ func TestAnnounceOnlyAcceptedOnTheRelaysVPNAddress(t *testing.T) {
 	if w := announce(h, remote, `{"ports":[80]}`, withLocal("198.51.100.1:51821")); w.Code != 403 {
 		t.Errorf("via the public address: got %d", w.Code)
 	}
-	if len(st.Peers()[0].Ports) != 0 {
+	if len(st.Members(home(st))[0].Ports) != 0 {
 		t.Error("announcement over the public interface was stored")
 	}
 	if w := announce(h, remote, `{"ports":[80]}`, withLocal("10.88.0.1:51821")); w.Code != 200 {
@@ -238,9 +238,9 @@ func TestAnnounceOnlyAcceptedOnTheRelaysVPNAddress(t *testing.T) {
 func TestAnnounceReloadFailureIs500(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
-	tok, _ := st.Invite(wgconf.RoleServer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	srv, _ := st.Redeem(tok, "dev", key(1))
-	h := Handler(st, net1, func() error { return errors.New("nft failed") })
+	h := Handler(st, net1, func() error { return errors.New("nft failed") }, noSession)
 	if w := announce(h, srv.Address.String()+":1", `{"ports":[80]}`); w.Code != 500 {
 		t.Fatalf("got %d", w.Code)
 	}
@@ -256,17 +256,17 @@ func TestAnnouncePortsClientSendsPortsAndSurfacesRefusal(t *testing.T) {
 		w.WriteHeader(status)
 	}))
 	defer fake.Close()
-	if err := AnnouncePorts(context.Background(), fake.URL+"/", []int{43121, 5000}); err != nil {
+	if err := AnnouncePorts(context.Background(), fake.URL+"/", "", []int{43121, 5000}); err != nil {
 		t.Fatal(err)
 	}
 	if got != `POST /v1/ports {"ports":[43121,5000]}` {
 		t.Fatalf("request: %q", got)
 	}
-	if err := AnnouncePorts(context.Background(), fake.URL, nil); err != nil || !strings.Contains(got, `{"ports":[]}`) {
+	if err := AnnouncePorts(context.Background(), fake.URL, "", nil); err != nil || !strings.Contains(got, `{"ports":[]}`) {
 		t.Fatalf("empty list must be sent as []: %q %v", got, err)
 	}
 	status = 403
-	if err := AnnouncePorts(context.Background(), fake.URL, []int{80}); err == nil || !strings.Contains(err.Error(), "403") {
+	if err := AnnouncePorts(context.Background(), fake.URL, "", []int{80}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("want error mentioning 403, got %v", err)
 	}
 }
@@ -274,4 +274,13 @@ func TestAnnouncePortsClientSendsPortsAndSurfacesRefusal(t *testing.T) {
 func netTCP(s string) net.Addr {
 	a, _ := net.ResolveTCPAddr("tcp", s)
 	return a
+}
+
+// home is the relay the store uses when a command does not name one.
+func home(s *relay.Store) string {
+	id, err := s.DefaultRelay()
+	if err != nil {
+		panic(err)
+	}
+	return id
 }

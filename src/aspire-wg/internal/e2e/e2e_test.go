@@ -225,8 +225,8 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 		}
 	})
 
-	// Relay: only port 5000 may be reached by consumers.
-	initOut := sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP+" --ports 5000")
+	// Relay: consumers reach only what the server announces.
+	initOut := sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP)
 	m := regexp.MustCompile(`public key (\S+)`).FindStringSubmatch(initOut)
 	if m == nil {
 		t.Fatalf("no relay key in %q", initOut)
@@ -261,6 +261,8 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 	// Server: two web services on loopback, published by `expose`.
 	background("server", "web", "exec healthd -listen 127.0.0.1:5000 -name web")
 	background("server", "api", "exec healthd -listen 127.0.0.1:5001 -name api")
+	// On the VPN address but not part of the AppHost: only the firewall can stop it.
+	background("server", "other", "exec healthd -listen "+vpnAddr["server"]+":5002 -name other")
 	setDescribe(5000, 5001)
 	background("server", "expose", "exec aspire-wg expose --interval 1s")
 
@@ -281,9 +283,13 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 		})
 	})
 
-	t.Run("relay allow-list blocks other ports", func(t *testing.T) {
-		if out, err := get(5001); err == nil {
-			t.Errorf("port 5001 reachable although only 5000 is allowed: %s", out)
+	t.Run("relay blocks ports the server did not announce", func(t *testing.T) {
+		eventually(t, "the unannounced listener to answer the relay", 10*time.Second, func() error {
+			_, err := lab.Exec("relay", "curl", "-sS", "--max-time", "3", "http://"+vpnAddr["server"]+":5002/healthz")
+			return err
+		})
+		if out, err := get(5002); err == nil {
+			t.Errorf("port 5002 reachable although it was never announced: %s", out)
 		}
 	})
 
