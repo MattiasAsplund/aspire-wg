@@ -55,7 +55,7 @@ State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `privat
 - `internal/discover`: parses `aspire describe` JSON into exposable endpoints (fixture in `testdata/`).
 - `internal/forward`: the loopback-to-VPN-address TCP forwarder.
 
-Each package has `_test.go` files (`internal/e2e` holds the opt-in LXC lab tests; `TestAspireTemplatePortsReachConsumerThroughRelay` installs the Aspire CLI from aspire.dev on the server, generates a template site, runs it and checks the ports reach the consumer, see its header for how to run it); run all tests with `go test ./...` from `src/aspire-wg/`. Security properties (default-deny firewall, no wildcard binds, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
+Each package has `_test.go` files (`internal/e2e` holds the opt-in LXC lab tests; `TestTwoRelaysStayIsolatedOnOneInterface` sends real traffic between two relays, and is the one to run after changing the firewall; `TestAspireTemplatePortsReachConsumerThroughRelay` installs the Aspire CLI from aspire.dev on the server, generates a template site, runs it and checks the ports reach the consumer, see its header for how to run it); run all tests with `go test ./...` from `src/aspire-wg/`. Security properties (default-deny firewall, no wildcard binds, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
 
 ---
 
