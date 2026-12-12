@@ -61,7 +61,7 @@ type Env struct {
 
 	// AnnouncePorts tells the relay (at the given enrolment URL) which TCP
 	// ports this server publishes. nil disables announcing.
-	AnnouncePorts func(ctx context.Context, relayURL string, ports []int) error
+	AnnouncePorts func(ctx context.Context, relayURL, relayID string, ports []int) error
 }
 
 const usage = `usage: aspire-wg <command>
@@ -576,7 +576,7 @@ func cmdExpose(ctx context.Context, env Env, args []string) error {
 		if env.AnnouncePorts == nil || relayURL == "" || (announcedOnce && slices.Equal(ports, announcedPorts)) {
 			return
 		}
-		if err := env.AnnouncePorts(ctx, relayURL, ports); err != nil {
+		if err := env.AnnouncePorts(ctx, relayURL, "", ports); err != nil {
 			if w := err.Error(); w != lastAnnounceWarning {
 				fmt.Fprintf(env.Out, "warning: could not announce ports to the relay (will retry): %v\n", err)
 				lastAnnounceWarning = w

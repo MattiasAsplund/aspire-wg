@@ -56,7 +56,7 @@ func TestJoinSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := JoinResponse{Address: "10.88.0.2", Role: wgconf.RoleServer, Subnet: "10.88.0.0/24",
-		Endpoint: "relay.example.com:51820", RelayPublicKey: "RELAYPUB="}
+		Endpoint: "relay.example.com:51820", RelayPublicKey: "RELAYPUB=", RelayID: home(st)}
 	if resp != want {
 		t.Fatalf("got %+v want %+v", resp, want)
 	}
@@ -256,17 +256,17 @@ func TestAnnouncePortsClientSendsPortsAndSurfacesRefusal(t *testing.T) {
 		w.WriteHeader(status)
 	}))
 	defer fake.Close()
-	if err := AnnouncePorts(context.Background(), fake.URL+"/", []int{43121, 5000}); err != nil {
+	if err := AnnouncePorts(context.Background(), fake.URL+"/", "", []int{43121, 5000}); err != nil {
 		t.Fatal(err)
 	}
 	if got != `POST /v1/ports {"ports":[43121,5000]}` {
 		t.Fatalf("request: %q", got)
 	}
-	if err := AnnouncePorts(context.Background(), fake.URL, nil); err != nil || !strings.Contains(got, `{"ports":[]}`) {
+	if err := AnnouncePorts(context.Background(), fake.URL, "", nil); err != nil || !strings.Contains(got, `{"ports":[]}`) {
 		t.Fatalf("empty list must be sent as []: %q %v", got, err)
 	}
 	status = 403
-	if err := AnnouncePorts(context.Background(), fake.URL, []int{80}); err == nil || !strings.Contains(err.Error(), "403") {
+	if err := AnnouncePorts(context.Background(), fake.URL, "", []int{80}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("want error mentioning 403, got %v", err)
 	}
 }

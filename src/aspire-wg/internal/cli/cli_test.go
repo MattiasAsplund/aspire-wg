@@ -592,7 +592,7 @@ type announced struct {
 // withAnnouncer records what expose tells the relay; fail makes call number i (0-based) fail.
 func withAnnouncer(env *Env, fail map[int]error) *[]announced {
 	var got []announced
-	env.AnnouncePorts = func(ctx context.Context, url string, ports []int) error {
+	env.AnnouncePorts = func(ctx context.Context, url, _ string, ports []int) error {
 		i := len(got)
 		got = append(got, announced{url, append([]int{}, ports...)})
 		return fail[i]
