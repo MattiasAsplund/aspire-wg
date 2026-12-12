@@ -115,7 +115,7 @@ func TestRenderRelayLoadsTheFirewallBeforeTheInterface(t *testing.T) {
 }
 
 func TestFirewallScript(t *testing.T) {
-	want := `table inet aspire_wg { set access { type ipv4_addr . ipv4_addr . inet_service; }; chain forward { type filter hook forward priority 0; policy accept; }; chain peers { }; chain input { type filter hook input priority 0; policy accept; }; }
+	want := `table inet aspire_wg { set access { type ipv4_addr . ipv4_addr . inet_service; }; set session { type ipv4_addr; flags dynamic, timeout; timeout 1h; }; chain forward { type filter hook forward priority 0; policy accept; }; chain peers { }; chain input { type filter hook input priority 0; policy accept; }; }
 flush chain inet aspire_wg forward
 flush chain inet aspire_wg peers
 flush chain inet aspire_wg input
@@ -123,8 +123,8 @@ flush set inet aspire_wg access
 add rule inet aspire_wg forward iifname "wg0" oifname "wg0" jump peers
 add rule inet aspire_wg forward iifname "wg0" drop
 add rule inet aspire_wg forward oifname "wg0" drop
-add rule inet aspire_wg peers ip saddr . ip daddr . tcp dport @access accept
-add rule inet aspire_wg peers ip daddr . ip saddr . tcp sport @access ct state established accept
+add rule inet aspire_wg peers ip saddr . ip daddr . tcp dport @access ip saddr @session update @session { ip saddr timeout 1h } accept
+add rule inet aspire_wg peers ip daddr . ip saddr . tcp sport @access ip daddr @session ct state established accept
 add rule inet aspire_wg peers drop
 add rule inet aspire_wg input iifname "wg0" ct state established,related accept
 add rule inet aspire_wg input iifname "wg0" tcp dport 51821 accept
@@ -205,5 +205,29 @@ func TestParseRelayKeyReadsThePeersKeyFromAClientConfig(t *testing.T) {
 		if _, err := ParseRelayKey(bad); err == nil {
 			t.Errorf("%q: expected error", bad)
 		}
+	}
+}
+
+// Sessions exist only in the kernel, and the relay reloads every 30 seconds:
+// a reload that emptied or re-added them would end or renew everyone's.
+func TestFirewallScriptLeavesSessionsAlone(t *testing.T) {
+	for _, line := range strings.Split(FirewallScript(testNet, twoRelays()), "\n") {
+		for _, bad := range []string{"flush set inet aspire_wg session", "add element inet aspire_wg session", "delete table", "flush table", "flush ruleset"} {
+			if strings.Contains(line, bad) {
+				t.Errorf("a reload must not touch sessions: %s", line)
+			}
+		}
+	}
+}
+
+// Adding first makes the delete safe when there is no session yet; deleting
+// and adding restarts the hour when there is one.
+func TestSessionScriptRestartsTheSession(t *testing.T) {
+	want := `add element inet aspire_wg session { 10.88.0.3 }
+delete element inet aspire_wg session { 10.88.0.3 }
+add element inet aspire_wg session { 10.88.0.3 }
+`
+	if got := SessionScript(netip.MustParseAddr("10.88.0.3")); got != want {
+		t.Errorf("got:\n%s", got)
 	}
 }

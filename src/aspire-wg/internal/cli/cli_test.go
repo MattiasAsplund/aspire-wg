@@ -570,7 +570,7 @@ func TestReloadReappliesFirewallWithEnrolledPeers(t *testing.T) {
 	}
 	var last string
 	for _, c := range relayRun.calls {
-		if c.name == "nft" && len(c.args) > 0 && c.args[0] == "-f" {
+		if c.name == "nft" && len(c.args) > 0 && c.args[0] == "-f" && strings.HasPrefix(c.stdin, "table ") { // not a session
 			last = c.stdin
 		}
 	}
@@ -716,7 +716,7 @@ func TestAnnouncedPortsReachTheRelayFirewall(t *testing.T) {
 	lastScript := func() string {
 		var last string
 		for _, c := range relayRun.calls {
-			if c.name == "nft" && len(c.args) > 0 && c.args[0] == "-f" {
+			if c.name == "nft" && len(c.args) > 0 && c.args[0] == "-f" && strings.HasPrefix(c.stdin, "table ") { // not a session
 				last = c.stdin
 			}
 		}

@@ -43,7 +43,7 @@ func setup(t *testing.T) (*httptest.Server, *relay.Store, *int) {
 		t.Fatal(err)
 	}
 	calls := 0
-	srv := httptest.NewServer(Handler(st, net1, func() error { calls++; return nil }))
+	srv := httptest.NewServer(Handler(st, net1, func() error { calls++; return nil }, noSession))
 	t.Cleanup(srv.Close)
 	return srv, st, &calls
 }
@@ -128,7 +128,7 @@ func TestMethodAndPath(t *testing.T) {
 func TestOnChangeFailureIs500ButPeerIsRegistered(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
-	srv := httptest.NewServer(Handler(st, net1, func() error { return errors.New("wg down") }))
+	srv := httptest.NewServer(Handler(st, net1, func() error { return errors.New("wg down") }, noSession))
 	defer srv.Close()
 	tok, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	if got := post(t, srv.URL, `{"token":"`+tok+`","name":"a","public_key":"`+key(1)+`"}`).StatusCode; got != 500 {
@@ -161,7 +161,7 @@ func autoSetup(t *testing.T) (http.Handler, *relay.Store, *int, wgconf.Peer, wgc
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
 	calls := 0
-	h := Handler(st, net1, func() error { calls++; return nil })
+	h := Handler(st, net1, func() error { calls++; return nil }, noSession)
 	t1, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	srv, _ := st.Redeem(t1, "dev", key(1))
 	t2, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
@@ -240,7 +240,7 @@ func TestAnnounceReloadFailureIs500(t *testing.T) {
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
 	tok, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	srv, _ := st.Redeem(tok, "dev", key(1))
-	h := Handler(st, net1, func() error { return errors.New("nft failed") })
+	h := Handler(st, net1, func() error { return errors.New("nft failed") }, noSession)
 	if w := announce(h, srv.Address.String()+":1", `{"ports":[80]}`); w.Code != 500 {
 		t.Fatalf("got %d", w.Code)
 	}

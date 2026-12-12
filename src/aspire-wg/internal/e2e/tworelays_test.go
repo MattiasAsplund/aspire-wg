@@ -1,6 +1,6 @@
 // End-to-end test of two relays on one relay host, with one WireGuard interface:
-// each has its own server and consumer, and nothing may cross between them
-// unless a machine has joined both.
+// each has its own server and consumer, nothing may cross between them unless a
+// machine has joined both, and a consumer's access ends when it goes unused.
 //
 //	consumer, consumer2 ── awgB ── relay ── awgA ── server, server2
 //
@@ -87,6 +87,64 @@ func (l *twoRelayLab) refused(from, addr string, port int) {
 	if out, err := l.get(from, addr, port); err == nil {
 		l.t.Errorf("%s reached %s:%d: %s", from, addr, port, out)
 	}
+}
+
+// ticks counts the lines a machine's stream has delivered to /var/log/ticks.log.
+func (l *twoRelayLab) ticks(name string) int {
+	l.t.Helper()
+	n, err := strconv.Atoi(l.sh(name, "wc -l </var/log/ticks.log"))
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return n
+}
+
+func (l *twoRelayLab) streaming(name string) {
+	l.t.Helper()
+	eventually(l.t, "the stream to flow", 15*time.Second, func() error {
+		if n := l.ticks(name); n < 5 {
+			return fmt.Errorf("%d lines", n)
+		}
+		return nil
+	})
+}
+
+// stalls waits for the stream to stop. Silence can only be observed over a
+// window; a live stream sends about ten lines in this one.
+func (l *twoRelayLab) stalls(name string) {
+	l.t.Helper()
+	eventually(l.t, "the open stream to stop", 15*time.Second, func() error {
+		before := l.ticks(name)
+		time.Sleep(2 * time.Second)
+		if after := l.ticks(name); after != before {
+			return fmt.Errorf("still flowing: %d -> %d", before, after)
+		}
+		return nil
+	})
+}
+
+// session returns how long the address's session on the relay still has.
+func (l *twoRelayLab) session(addr string) (time.Duration, bool) {
+	l.t.Helper()
+	out := l.sh("relay", "nft list set inet aspire_wg session")
+	m := regexp.MustCompile(regexp.QuoteMeta(addr) + ` (?:timeout \S+ )?expires ([0-9hms]+)`).FindStringSubmatch(out)
+	if m == nil {
+		if strings.Contains(out, addr+" ") {
+			l.t.Fatalf("cannot read the expiry in:\n%s", out)
+		}
+		return 0, false
+	}
+	d, err := time.ParseDuration(m[1])
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return d, true
+}
+
+func (l *twoRelayLab) setSession(addr, timeout string) {
+	l.t.Helper()
+	e := "element inet aspire_wg session { " + addr
+	l.sh("relay", fmt.Sprintf("printf '%%s\\n' 'add %s }' 'delete %s }' 'add %s timeout %s }' | nft -f -", e, e, e, timeout))
 }
 
 func TestTwoRelaysStayIsolatedOnOneInterface(t *testing.T) {
@@ -244,37 +302,60 @@ func TestTwoRelaysStayIsolatedOnOneInterface(t *testing.T) {
 		l.reaches("consumer", server, 5000, "web")
 	})
 
+	t.Run("a consumer's access lasts only while it is used", func(t *testing.T) {
+		l.t = t
+		const c = "consumer2"
+		addr := l.vpn[c]
+		// Joining gave it a session.
+		l.reaches(c, server2, 6000, "other")
+		if left, ok := l.session(addr); !ok || left < 50*time.Minute {
+			t.Fatalf("after joining: %v %v", left, ok)
+		}
+
+		l.setSession(addr, "10m")
+		l.sh("relay", "aspire-wg relay delete $(aspire-wg relay create scratch | sed -n \"s/^created relay //p\")") // reloads
+		if left, ok := l.session(addr); !ok || left > 10*time.Minute {
+			t.Errorf("a reload changed the session: %v %v", left, ok)
+		}
+		l.reaches(c, server2, 6000, "other")
+		if left, ok := l.session(addr); !ok || left < 50*time.Minute {
+			t.Errorf("using it did not extend the session: %v %v", left, ok)
+		}
+
+		l.setSession(addr, "3s")
+		eventually(t, "the idle session to end", 20*time.Second, func() error {
+			if left, ok := l.session(addr); ok {
+				return fmt.Errorf("%v left", left)
+			}
+			return nil
+		})
+		l.refused(c, server2, 6000)
+		if _, ok := l.session(addr); ok {
+			t.Error("a refused connection started a session")
+		}
+		l.sh("relay", "aspire-wg activate --relay-id "+relayB+" biz")
+		l.reaches(c, server2, 6000, "other")
+
+		// An open connection must not outlive the session. A live stream keeps
+		// renewing it, so end it the way the timeout would.
+		l.background(c, "ticks", "exec curl -sSN --max-time 120 http://"+server2+":6000/stream")
+		l.streaming(c)
+		l.sh("relay", "nft delete element inet aspire_wg session { "+addr+" }")
+		l.stalls(c)
+		l.sh("relay", "aspire-wg activate --relay-id "+relayB+" biz")
+		l.sh(c, "pkill curl || true")
+	})
+
 	t.Run("revoking cuts an open connection while the tunnel stays", func(t *testing.T) {
 		l.t = t
 		l.join("consumer", relayB, "consumer", "anna")
 		l.reaches("consumer", server2, 6000, "other")
 		l.background("consumer", "ticks", "exec curl -sSN --max-time 120 http://"+server+":5000/stream")
-		ticks := func() int {
-			n, err := strconv.Atoi(l.sh("consumer", "wc -l </var/log/ticks.log"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			return n
-		}
-		eventually(t, "the stream to flow", 15*time.Second, func() error {
-			if n := ticks(); n < 5 {
-				return fmt.Errorf("%d lines", n)
-			}
-			return nil
-		})
+		l.streaming("consumer")
 
 		l.sh("relay", "aspire-wg revoke --relay-id "+relayA+" biz")
 
-		// Silence can only be observed over a window; a live stream sends about
-		// ten lines in this one.
-		eventually(t, "the open stream to stop", 15*time.Second, func() error {
-			before := ticks()
-			time.Sleep(2 * time.Second)
-			if after := ticks(); after != before {
-				return fmt.Errorf("still flowing: %d -> %d", before, after)
-			}
-			return nil
-		})
+		l.stalls("consumer")
 		l.refused("consumer", server, 5000)
 		// Its tunnel and its other membership are untouched.
 		l.reaches("consumer", server2, 6000, "other")

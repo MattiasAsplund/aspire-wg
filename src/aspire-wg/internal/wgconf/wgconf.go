@@ -16,6 +16,9 @@ const (
 	Interface = "wg0"
 	// DefaultEnrolPort is the TCP port of the enrolment and announce endpoint.
 	DefaultEnrolPort = 51821
+	// sessionTimeout is how long a consumer keeps its access without using it,
+	// in nft's notation.
+	sessionTimeout = "1h"
 )
 
 type Role string
@@ -107,8 +110,10 @@ const grantsPerStatement = 500
 // table, so that other sets in it survive.
 //
 // Only traffic on the VPN interface is restricted. Between peers, packets pass
-// only for a grant, replies included, so withdrawing a grant also stops open
-// connections. Peers may reach nothing on the relay itself but enrolment.
+// only for a grant and while the consumer has a session, replies included, so
+// withdrawing either also stops open connections. Every packet from a consumer
+// renews its session. The session set is declared but never flushed or filled
+// here. Peers may reach nothing on the relay itself but enrolment.
 func firewall(n Network, members []Member) []string {
 	enrol := n.EnrolPort
 	if enrol == 0 {
@@ -117,6 +122,7 @@ func firewall(n Network, members []Member) []string {
 	const table = "inet aspire_wg"
 	out := []string{
 		"table " + table + " { set access { type ipv4_addr . ipv4_addr . inet_service; }; " +
+			"set session { type ipv4_addr; flags dynamic, timeout; timeout " + sessionTimeout + "; }; " +
 			"chain forward { type filter hook forward priority 0; policy accept; }; chain peers { }; " +
 			"chain input { type filter hook input priority 0; policy accept; }; }",
 		"flush chain " + table + " forward",
@@ -129,8 +135,8 @@ func firewall(n Network, members []Member) []string {
 	rule("forward", on("iifname")+" "+on("oifname")+" jump peers")
 	rule("forward", on("iifname")+" drop")
 	rule("forward", on("oifname")+" drop")
-	rule("peers", "ip saddr . ip daddr . tcp dport @access accept")
-	rule("peers", "ip daddr . ip saddr . tcp sport @access ct state established accept")
+	rule("peers", "ip saddr . ip daddr . tcp dport @access ip saddr @session update @session { ip saddr timeout "+sessionTimeout+" } accept")
+	rule("peers", "ip daddr . ip saddr . tcp sport @access ip daddr @session ct state established accept")
 	rule("peers", "drop")
 	rule("input", on("iifname")+" ct state established,related accept")
 	rule("input", on("iifname")+" tcp dport "+strconv.Itoa(enrol)+" accept")
@@ -191,4 +197,12 @@ func ParseRelayKey(conf string) (string, error) {
 		}
 	}
 	return "", errors.New("wgconf: no PublicKey in [Peer]")
+}
+
+// SessionScript returns an `nft -f` script that gives the consumer a full
+// session, whether or not it has one. Deleting needs the element to exist, so it
+// is added first; re-adding restarts the clock on every version of nft.
+func SessionScript(consumer netip.Addr) string {
+	element := " element inet aspire_wg session { " + consumer.String() + " }\n"
+	return "add" + element + "delete" + element + "add" + element
 }

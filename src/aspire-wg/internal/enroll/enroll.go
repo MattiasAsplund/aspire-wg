@@ -52,8 +52,11 @@ type MembershipResponse struct {
 
 // Handler serves POST /v1/join for new devices and, for enrolled devices over
 // the VPN, POST /v1/memberships and /v1/ports. onChange runs after the state
-// changed (typically: apply the firewall and reload WireGuard).
-func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handler {
+// changed (typically: apply the firewall and reload WireGuard). After a consumer
+// joined a relay, startSession gives it its first session: redeeming the
+// single-use invite stands for signing in. It reports its own failures, since
+// the join has already happened.
+func Handler(s *relay.Store, n wgconf.Network, onChange func() error, startSession func(netip.Addr)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/join", func(w http.ResponseWriter, r *http.Request) {
 		var req JoinRequest
@@ -78,6 +81,9 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 		if err := onChange(); err != nil {
 			http.Error(w, "peer registered but relay reload failed", http.StatusInternalServerError)
 			return
+		}
+		if peer.Role == wgconf.RoleConsumer {
+			startSession(peer.Address)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(JoinResponse{
@@ -119,6 +125,9 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 		if err := onChange(); err != nil {
 			http.Error(w, "joined but relay reload failed", http.StatusInternalServerError)
 			return
+		}
+		if m.Role == wgconf.RoleConsumer {
+			startSession(m.Address)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(MembershipResponse{RelayID: m.RelayID, Role: m.Role})

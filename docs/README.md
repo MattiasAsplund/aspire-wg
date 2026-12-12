@@ -74,6 +74,7 @@ Any number of servers and consumers can join one relay.
 4. **Status**: `aspire-wg status` shows peers, handshake age and transfer counters.
 5. **Lifecycle**: `up` and `down` wrap `wg-quick`.
 6. **Revocation**: `revoke <name>` removes a peer on the relay immediately.
+7. **Session expiry**: a consumer's access ends after an hour without use.
 
 ---
 
@@ -306,6 +307,22 @@ sudo aspire-wg revoke tester-bo
 
 The peer is removed from `wg0.conf` and the running interface is updated in place, without dropping other tunnels. To give someone access again, issue a new invite.
 
+### Consumer sessions
+
+A consumer's access lasts while it is used and **ends after an hour without traffic**. Its tunnel stays up and it stays a member; requests just time out. Renew it on the relay:
+
+```bash
+sudo aspire-wg activate tester-bo      # add --relay-id <ID> if there are several relays
+```
+
+- Joining starts the first session, so a new consumer needs no `activate`.
+- Any traffic to a shared port extends the hour, including an idle browser tab that keeps polling.
+- A session belongs to the machine, so one renewal covers every relay it is a consumer in.
+- Servers do not expire.
+- Sessions live only in the relay's kernel. **After a reboot of the relay, or `down` and `up`, every consumer needs `activate`.**
+
+Until FolkID sign-in can renew sessions, this is a manual step for the relay operator.
+
 ---
 
 ## 6. Several relays (one per team or project)
@@ -465,6 +482,7 @@ On an Ubuntu server or consumer, use [`sudo wg-quick up wg0` and `down wg0`](#ub
 | Stop sharing | dev machine | Ctrl+C `expose`, `aspire stop`, `aspire-wg down` |
 | Add a tester | relay | `sudo aspire-wg invite --role consumer` |
 | Remove a tester | relay | `sudo aspire-wg revoke <name>` |
+| Let an idle tester back in | relay | `sudo aspire-wg activate <name>` |
 
 `status` output per peer:
 
@@ -488,6 +506,7 @@ aspire-wg serve [--listen :51821]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
 aspire-wg expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
 aspire-wg revoke [--relay-id ID] <name>
+aspire-wg activate [--relay-id ID] <name>
 aspire-wg up | down | status
 aspire-wg --reset
 ```
@@ -498,6 +517,7 @@ aspire-wg --reset
 | `invite` | relay | Create a single-use token and print the matching `join` command. |
 | `serve` | relay | Run the enrolment endpoint (`POST /v1/join`). |
 | `revoke` | relay | Remove a peer and reload WireGuard. |
+| `activate` | relay | Renew a consumer's session. Needs the tunnel up. |
 | `join` | server, consumer | Generate keys, redeem a token, write `wg0.conf`. `<token>` must come first. `--name` defaults to the hostname. |
 | `expose` | server | Publish AppHost endpoints on the VPN address. |
 | `up`, `down` | all | `wg-quick up/down` on `wg0.conf`. |
@@ -518,6 +538,8 @@ State lives in `/etc/aspire-wg` on the relay, and in the directory named by `ASP
 | `state.json.v1` | relay | Copy of the old `state.json`, written when upgrading. |
 
 **Upgrading a relay:** stop `serve`, replace the binary and start `serve` again. It converts `state.json`, rewrites `wg0.conf` and replaces the firewall on the running tunnel, so start it before the next `aspire-wg up`. A relay set up with a fixed `--ports` list, or without `--ports`, now opens only announced ports. An older `serve` that is left running can no longer read the state. To go back, stop `serve`, restore the old binary and copy `state.json.v1` over `state.json`; anything changed since the upgrade is lost.
+
+**Consumers that joined before sessions existed have none**, so they lose access at the upgrade until you run `activate` for each.
 
 All files are written with mode `0600`, except `vpn-address` (`0644`).
 
@@ -542,8 +564,8 @@ sudo aspire-wg --reset     # relay
 # Security considerations
 
 - WireGuard authenticates and encrypts everything between peers. The relay is the router, so treat it as trusted infrastructure.
-- Aspire dashboards and services are often unauthenticated in development. **The VPN is then the only access control.** Give each person their own key (one invite per machine), revoke when finished.
-- Default-deny between peers: consumers reach only announced ports; nothing can initiate connections to consumers. If the relay cannot apply its state, it closes all access and retries.
+- Aspire dashboards and services are often unauthenticated in development. **The VPN is then the only access control.** Give each person their own key (one invite per machine), revoke when finished. A consumer's session ending limits how long an unused machine keeps access; it does not protect against someone who is using a stolen key.
+- Default-deny between peers: consumers reach only announced ports, and only while their session lasts; nothing can initiate connections to consumers. If the relay cannot apply its state, it closes all access and retries.
 - `expose` never listens on a wildcard address, always forwards to `127.0.0.1`, and never reads secrets from the describe output.
 - Enrolment is plain HTTP. Always pass `--relay-key` and `--mode` (the `invite` output includes both), and keep token lifetimes short. Tokens are single-use and stored hashed.
 - Only the relay's UDP WireGuard port and TCP enrolment port face the Internet.
@@ -565,6 +587,7 @@ sudo aspire-wg --reset     # relay
 | `status`: `Operation not permitted` | On a server or consumer, use `sudo wg show`. |
 | `no configuration in /etc/aspire-wg (run init or join first)` | `ASPIRE_WG_DIR` is not set in this shell, or you ran the command with `sudo`. |
 | `status` shows `no handshake` | UDP 51820 is blocked, the endpoint is wrong, or `up` has not been run on the relay. |
+| Consumer could open a URL earlier, and now it times out | Its session ended: run `sudo aspire-wg activate <name>` on the relay. |
 | Consumer cannot open a URL | Are `expose` and the relay's `serve` running? Is the port listed (`sudo nft list set inet aspire_wg access`)? `status` on both sides should show recent handshakes. A warning in the `serve` log means access is closed until the problem is fixed. |
 | `expose: --bind must be a specific address` | Wildcards are refused on purpose. |
 | `expose: no VPN address` | Run `join` first. If this server joined with an earlier version, pass `--bind <vpn address>` and `--relay http://<relay VPN address>:51821`. |

@@ -38,7 +38,7 @@ func newTenants(t *testing.T, onChange ...func() error) tenants {
 	if len(onChange) > 0 {
 		change = onChange[0]
 	}
-	tn := tenants{h: Handler(st, net1, change), st: st, calls: &calls}
+	tn := tenants{h: Handler(st, net1, change, noSession), st: st, calls: &calls}
 	for i, p := range []struct {
 		relayID *string
 		member  *relay.Member

@@ -8,7 +8,7 @@
 
 Three kinds of machine take part in one VPN (default subnet `10.88.0.0/24`, interface `wg0`):
 
-- **Relay ("intermediate")**: a publicly reachable host that runs WireGuard as the hub. It holds the peer list, hands out addresses (the relay itself takes the first host address), and enforces an `nft` firewall: between peers, **consumers may reach only the ports that servers in the same relay announced**; on the relay host, peers reach only the enrolment port and ping. Traffic not using `wg0` is not filtered.
+- **Relay ("intermediate")**: a publicly reachable host that runs WireGuard as the hub. It holds the peer list, hands out addresses (the relay itself takes the first host address), and enforces an `nft` firewall: between peers, **consumers may reach only the ports that servers in the same relay announced, and only while they have a session**; on the relay host, peers reach only the enrolment port and ping. Traffic not using `wg0` is not filtered.
 - **Server**: the machine running the Aspire AppHost. It joins the VPN and runs `expose`, which publishes the AppHost's loopback HTTP(S) endpoints on its VPN address.
 - **Consumer**: a machine (for example a tester's or a colleague's) that joins the VPN to open those endpoints.
 
@@ -24,7 +24,7 @@ Aspire picks its endpoint ports at random on every run, so there is no static po
 
 ### Applying state
 
-`wgconf.Access` turns memberships into allowed (consumer, server, port) combinations, which live in the nft set `access`; replies are checked against it too, so removing one stops open connections. `cli.Reload` holds the state lock while it writes `wg0.conf` (the firewall as inline `PreUp` commands), applies the firewall and then syncs WireGuard. On any failure it withdraws all grants. `serve` reconciles at start and every 30 s.
+`wgconf.Access` turns memberships into allowed (consumer, server, port) combinations, which live in the nft set `access`; replies are checked against it too, so removing one stops open connections. Consumers also need a live entry in the set `session` (1 h, renewed by their packets; replies need it too). Reloads never flush or fill that set; only a consumer join and `aspire-wg activate` (relay host only) add to it, via `wgconf.SessionScript`. `cli.Reload` holds the state lock while it writes `wg0.conf` (the firewall as inline `PreUp` commands), applies the firewall and then syncs WireGuard. On any failure it withdraws all grants. `serve` reconciles at start and every 30 s.
 
 ### Exposing the AppHost
 
@@ -40,6 +40,7 @@ aspire-wg serve [--listen :51821]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
 aspire-wg expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
 aspire-wg revoke [--relay-id ID] <name>
+aspire-wg activate [--relay-id ID] <name>
 aspire-wg up | down | status
 ```
 

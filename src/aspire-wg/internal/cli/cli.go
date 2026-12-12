@@ -79,6 +79,7 @@ const usage = `usage: aspire-wg <command>
   expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR]
                                      (server: publish the running AppHost's endpoints on the VPN address)
   revoke [--relay-id ID] <name>      (relay)
+  activate [--relay-id ID] <name>    (relay: renew a consumer's access)
   up | down | status
   --reset                            (take the tunnel down and delete this machine's configuration)`
 
@@ -103,6 +104,8 @@ func Run(ctx context.Context, env Env, args []string) error {
 		return cmdJoin(ctx, env, args[1:])
 	case "revoke":
 		return cmdRevoke(env, args[1:])
+	case "activate":
+		return cmdActivate(env, args[1:])
 	case "expose":
 		return cmdExpose(ctx, env, args[1:])
 	case "up", "down":
@@ -309,6 +312,12 @@ func (e Env) apply(n wgconf.Network, members []relay.Member) error {
 	return err
 }
 
+// startSession lets a consumer use its grants until it has been idle too long.
+func (e Env) startSession(consumer netip.Addr) error {
+	_, err := e.Runner.Run(wgconf.SessionScript(consumer), "nft", "-f", "-")
+	return err
+}
+
 // closeAccess withdraws every grant. It loads the whole table with none, which
 // also covers a missing table, and failing that empties the set of grants.
 func (e Env) closeAccess(n wgconf.Network) error {
@@ -331,7 +340,12 @@ func ServeHandler(env Env) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return enroll.Handler(s, n, func() error { return Reload(env) }), nil
+	startSession := func(a netip.Addr) {
+		if err := env.startSession(a); err != nil {
+			fmt.Fprintf(env.Out, "warning: %s joined without access: %v; grant it with `aspire-wg activate`\n", a, err)
+		}
+	}
+	return enroll.Handler(s, n, func() error { return Reload(env) }, startSession), nil
 }
 
 func cmdServe(ctx context.Context, env Env, args []string) error {
@@ -430,6 +444,39 @@ func cmdRevoke(env Env, args []string) error {
 		return err
 	}
 	return Reload(env)
+}
+
+// cmdActivate gives a consumer a new session. It exists only on the relay host:
+// a consumer that could renew itself would never expire.
+func cmdActivate(env Env, args []string) error {
+	fs := newFlags("activate")
+	relayFlag := fs.String("relay-id", "", "relay the name belongs to (needed if there are several)")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		return errors.New("usage: activate [--relay-id ID] <name>")
+	}
+	name := fs.Arg(0)
+	s, err := relayHost(env)
+	if err != nil {
+		return err
+	}
+	relayID, err := chooseRelay(s, *relayFlag)
+	if err != nil {
+		return err
+	}
+	for _, m := range s.Members(relayID) {
+		if m.Name != name {
+			continue
+		}
+		if m.Role != wgconf.RoleConsumer {
+			return fmt.Errorf("activate: %q is a %s there; only consumers need a session", name, m.Role)
+		}
+		if err := env.startSession(m.Address); err != nil {
+			return fmt.Errorf("activate: could not start the session (is the tunnel up? run `aspire-wg up`): %w", err)
+		}
+		fmt.Fprintf(env.Out, "%s (%s) has access until it goes unused for an hour\n", name, m.Address)
+		return nil
+	}
+	return fmt.Errorf("activate: no member %q in that relay", name)
 }
 
 func cmdJoin(ctx context.Context, env Env, args []string) error {
