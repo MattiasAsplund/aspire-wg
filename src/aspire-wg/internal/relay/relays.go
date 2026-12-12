@@ -6,8 +6,6 @@ import (
 	"io"
 	"net/netip"
 	"slices"
-	"strings"
-	"unicode"
 
 	"aspirewg/internal/wgconf"
 )
@@ -21,6 +19,8 @@ const (
 type Relay struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
+	// Managed marks a relay created through the agent, the only ones it acts on.
+	Managed bool `json:"managed,omitempty"`
 }
 
 // Member is a device as seen from one relay.
@@ -48,7 +48,7 @@ func (s *Store) addRelay(label string) (Relay, error) {
 }
 
 func (s *Store) CreateRelay(label string) (Relay, error) {
-	if strings.TrimSpace(label) == "" || len(label) > maxLabel || strings.ContainsFunc(label, unicode.IsControl) {
+	if !validLabel(label) {
 		return Relay{}, ErrInvalidName
 	}
 	unlock, err := s.lock()
@@ -208,14 +208,20 @@ func (s *Store) DeleteRelay(id string) error {
 	if !s.st.hasRelay(id) {
 		return ErrNotFound
 	}
-	s.st.Relays = slices.DeleteFunc(s.st.Relays, func(r Relay) bool { return r.ID == id })
-	s.st.Memberships = slices.DeleteFunc(s.st.Memberships, func(m membership) bool { return m.RelayID == id })
-	s.st.Invites = slices.DeleteFunc(s.st.Invites, func(i invite) bool { return i.RelayID == id })
-	if s.st.DefaultRelay == id {
-		s.st.DefaultRelay = ""
-	}
-	s.st.dropUnusedDevices()
+	s.st.deleteRelay(id)
 	return s.save()
+}
+
+// deleteRelay removes the relay, its memberships and invites, and any device
+// that was in no other relay.
+func (st *state) deleteRelay(id string) {
+	st.Relays = slices.DeleteFunc(st.Relays, func(r Relay) bool { return r.ID == id })
+	st.Memberships = slices.DeleteFunc(st.Memberships, func(m membership) bool { return m.RelayID == id })
+	st.Invites = slices.DeleteFunc(st.Invites, func(i invite) bool { return i.RelayID == id })
+	if st.DefaultRelay == id {
+		st.DefaultRelay = ""
+	}
+	st.dropUnusedDevices()
 }
 
 var ErrAmbiguousRelay = errors.New("relay: the device serves several relays; name one")

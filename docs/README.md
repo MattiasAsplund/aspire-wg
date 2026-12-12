@@ -345,6 +345,35 @@ A server in several relays shares each AppHost in one of them, with one `expose`
 aspire-wg expose --relay-id <ID> --apphost ./shop/AppHost
 ```
 
+## 7. The agent: letting another service manage relays
+
+A web service should not run as root to change relays. `agent` offers it a narrow interface on a unix socket, usable by **one local user only**:
+
+```bash
+sudo aspire-wg agent --allow-user relay-api    # socket: /run/aspire-wg/agent.sock
+```
+
+The tunnel must be up, and `serve` should be running for port announcements. The agent knows nothing about people: the service decides who may do what, and **can give itself access to any relay it created**.
+
+It can only see and change **relays it created**. Relays you make on the command line are out of its reach, and `relay list` marks the agent's with `(agent)`.
+
+HTTP with JSON bodies. Devices are named by public key, and every change can safely be repeated:
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /v1/relays` | | `{"relays":[{"id","label"}]}` |
+| `PUT /v1/relays/{id}` | `{"label"}` | 204. `{id}` is a UUID you choose. |
+| `DELETE /v1/relays/{id}` | | 204 |
+| `GET /v1/relays/{id}/devices` | | `{"devices":[{"public_key","name","role","address","ports","session_seconds"}]}` |
+| `PUT /v1/relays/{id}/devices` | `{"public_key","name","role"}` | `{"address","role","subnet","endpoint","relay_public_key"}` |
+| `DELETE /v1/relays/{id}/devices` | `{"public_key"}` | 204 |
+| `PUT /v1/sessions` | `{"public_key"}` | 204. Consumers only. |
+
+Errors: 400 bad input, 403 not the agent's relay, 404 not found, 409 name taken or already a member, 500 the change could not be applied (repeat the request).
+
+- Adding a device does **not** start a session; ask for one with `PUT /v1/sessions`.
+- A session belongs to the machine, so starting one also renews it in any command-line relay that machine is a consumer in.
+
 # Setting up the server (the developer machine)
 
 The server is the machine running the Aspire AppHost.
@@ -503,6 +532,7 @@ aspire-wg init intermediate --endpoint host:port [--subnet CIDR]
 aspire-wg relay create <label> | list | delete <id>
 aspire-wg invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http://host:51821]
 aspire-wg serve [--listen :51821]
+aspire-wg agent --allow-user NAME|UID [--socket PATH]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
 aspire-wg expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
 aspire-wg revoke [--relay-id ID] <name>
@@ -516,6 +546,7 @@ aspire-wg --reset
 | `init intermediate` | relay | Create keys, network description, empty peer list and `wg0.conf`. Refuses to overwrite. |
 | `invite` | relay | Create a single-use token and print the matching `join` command. |
 | `serve` | relay | Run the enrolment endpoint (`POST /v1/join`). |
+| `agent` | relay | Let one local user manage relays of its own, over a unix socket. |
 | `revoke` | relay | Remove a peer and reload WireGuard. |
 | `activate` | relay | Renew a consumer's session. Needs the tunnel up. |
 | `join` | server, consumer | Generate keys, redeem a token, write `wg0.conf`. `<token>` must come first. `--name` defaults to the hostname. |

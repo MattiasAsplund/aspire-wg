@@ -74,6 +74,8 @@ const usage = `usage: aspire-wg <command>
   relay create <label> | list | delete <id>                     (relay)
   invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http://host:51821]
   serve [--listen :51821]            (relay: enrolment endpoint)
+  agent --allow-user NAME|UID [--socket PATH]
+                                     (relay: let one local user manage relays of its own)
   join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
                                      (on an enrolled machine, adds the invite's relay; tunnel up)
   expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR]
@@ -100,6 +102,8 @@ func Run(ctx context.Context, env Env, args []string) error {
 		return cmdInvite(env, args[1:])
 	case "serve":
 		return cmdServe(ctx, env, args[1:])
+	case "agent":
+		return cmdAgent(ctx, env, args[1:])
 	case "join":
 		return cmdJoin(ctx, env, args[1:])
 	case "revoke":

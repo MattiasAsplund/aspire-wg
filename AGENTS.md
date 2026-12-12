@@ -37,6 +37,7 @@ aspire-wg init intermediate --endpoint host:port [--subnet CIDR]
 aspire-wg relay create <label> | list | delete <id>
 aspire-wg invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http://host:51821]
 aspire-wg serve [--listen :51821]
+aspire-wg agent --allow-user NAME|UID [--socket PATH]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
 aspire-wg expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
 aspire-wg revoke [--relay-id ID] <name>
@@ -53,6 +54,7 @@ State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `privat
 - `internal/wgconf`: pure generation of WireGuard configs, address allocation and the `nft` rules.
 - `internal/relay`: persistent store of devices, relays, memberships and invites (file-locked JSON).
 - `internal/enroll`: the join protocol, HTTP handler and client.
+- `internal/agent`: the HTTP API on a unix socket through which another local service manages relays; peer-credential check (Linux). It uses only the store's managed operations (`relay/managed.go`), so it cannot touch relays made on the command line.
 - `internal/discover`: parses `aspire describe` JSON into exposable endpoints (fixture in `testdata/`).
 - `internal/forward`: the loopback-to-VPN-address TCP forwarder.
 
