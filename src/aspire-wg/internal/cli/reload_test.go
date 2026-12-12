@@ -165,7 +165,6 @@ func TestReloadFallsBackToFlushingWhenNoScriptLoads(t *testing.T) {
 
 func TestRevokeWithdrawsTheGrantAtOnce(t *testing.T) {
 	env, r, s := twoTenants(t)
-	// revoke works on the default relay until it can name one (step 5)
 	home, _ := s.DefaultRelay()
 	tok, _ := s.Invite(home, wgconf.RoleServer, time.Hour)
 	srv, _ := s.Redeem(tok, "srv", strings.Repeat("S", 43)+"=")
@@ -180,7 +179,7 @@ func TestRevokeWithdrawsTheGrantAtOnce(t *testing.T) {
 	if !strings.Contains(lastScript(t, r), ". 7000") {
 		t.Fatal("precondition: no grant for eve")
 	}
-	if err := Run(context.Background(), env, []string{"revoke", "eve"}); err != nil {
+	if err := Run(context.Background(), env, []string{"revoke", "--relay-id", home, "eve"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := lastScript(t, r); strings.Contains(got, ". 7000") || !strings.Contains(got, bothTenants) {

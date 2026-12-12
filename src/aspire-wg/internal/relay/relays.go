@@ -159,7 +159,7 @@ var ErrAlreadyMember = errors.New("relay: device is already a member of this rel
 // AddMembership consumes the token and makes an enrolled device, identified by
 // its address, a member of the invite's relay. The caller must have
 // authenticated the address. A refusal leaves the token usable.
-func (s *Store) AddMembership(token string, addr netip.Addr, name string) (Member, error) {
+func (s *Store) AddMembership(token string, addr netip.Addr, name string, want wgconf.Role) (Member, error) {
 	unlock, err := s.lock()
 	if err != nil {
 		return Member{}, err
@@ -179,6 +179,9 @@ func (s *Store) AddMembership(token string, addr netip.Addr, name string) (Membe
 		return Member{}, ErrInvalidName
 	}
 	inv := s.st.Invites[idx]
+	if want != "" && inv.Role != want {
+		return Member{}, ErrRoleMismatch
+	}
 	if slices.ContainsFunc(s.st.Memberships, func(m membership) bool { return m.RelayID == inv.RelayID && m.Address == addr }) {
 		return Member{}, ErrAlreadyMember
 	}
@@ -255,3 +258,5 @@ func (s *Store) WithMembers(fn func([]Member) error) error {
 	}
 	return fn(members)
 }
+
+var ErrRoleMismatch = errors.New("relay: the invite is for another role")

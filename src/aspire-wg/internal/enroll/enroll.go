@@ -40,8 +40,9 @@ type JoinResponse struct {
 
 // MembershipRequest adds an enrolled device to the relay of the invite.
 type MembershipRequest struct {
-	Token string `json:"token"`
-	Name  string `json:"name"`
+	Token string      `json:"token"`
+	Name  string      `json:"name"`
+	Role  wgconf.Role `json:"role,omitempty"` // refuse an invite for another role
 }
 
 type MembershipResponse struct {
@@ -97,7 +98,7 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 		if !decode(w, r, &req) {
 			return
 		}
-		m, err := s.AddMembership(req.Token, addr, req.Name)
+		m, err := s.AddMembership(req.Token, addr, req.Name, req.Role)
 		switch {
 		case errors.Is(err, relay.ErrInvalidToken):
 			http.Error(w, "invalid token", http.StatusForbidden)
@@ -108,7 +109,7 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 		case errors.Is(err, relay.ErrInvalidName):
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
-		case errors.Is(err, relay.ErrAlreadyMember), errors.Is(err, relay.ErrNameTaken):
+		case errors.Is(err, relay.ErrAlreadyMember), errors.Is(err, relay.ErrNameTaken), errors.Is(err, relay.ErrRoleMismatch):
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		case err != nil:

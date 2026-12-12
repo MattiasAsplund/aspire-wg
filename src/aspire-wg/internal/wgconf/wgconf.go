@@ -174,3 +174,21 @@ func ParsePrefix(conf string) (netip.Prefix, error) {
 	}
 	return netip.Prefix{}, errors.New("wgconf: no Address in [Interface]")
 }
+
+// ParseRelayKey returns the relay's public key from a client config.
+func ParseRelayKey(conf string) (string, error) {
+	inPeer := false
+	for _, line := range strings.Split(conf, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "["):
+			inPeer = strings.EqualFold(line, "[Peer]")
+		case inPeer:
+			k, v, ok := strings.Cut(line, "=")
+			if ok && strings.TrimSpace(k) == "PublicKey" && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v), nil
+			}
+		}
+	}
+	return "", errors.New("wgconf: no PublicKey in [Peer]")
+}

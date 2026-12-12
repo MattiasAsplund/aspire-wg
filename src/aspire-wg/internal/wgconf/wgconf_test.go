@@ -195,3 +195,15 @@ func TestParseAddressIgnoresPeerSections(t *testing.T) {
 		t.Fatal("an Address outside [Interface] must not count")
 	}
 }
+
+func TestParseRelayKeyReadsThePeersKeyFromAClientConfig(t *testing.T) {
+	conf := RenderClient("PRIV=", netip.MustParseAddr("10.88.0.2"), testNet)
+	if got, err := ParseRelayKey(conf); err != nil || got != "RELAYPUB=" {
+		t.Fatalf("%q %v", got, err)
+	}
+	for _, bad := range []string{"", "keep", "[Interface]\nPublicKey = x\n", "[Peer]\nPublicKey =\n"} {
+		if _, err := ParseRelayKey(bad); err == nil {
+			t.Errorf("%q: expected error", bad)
+		}
+	}
+}

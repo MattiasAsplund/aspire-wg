@@ -15,7 +15,7 @@ func serverInTwo(t *testing.T, s *Store) (dev Member, a, b string) {
 	a, b = newRelay(t, s, "a"), newRelay(t, s, "b")
 	dev = join(t, s, a, wgconf.RoleServer, "laptop", 1)
 	tok, _ := s.Invite(b, wgconf.RoleServer, time.Hour)
-	if _, err := s.AddMembership(tok, dev.Address, "laptop"); err != nil {
+	if _, err := s.AddMembership(tok, dev.Address, "laptop", ""); err != nil {
 		t.Fatal(err)
 	}
 	return dev, a, b
@@ -56,7 +56,7 @@ func TestPortsAreRefusedForARelayTheDeviceDoesNotServe(t *testing.T) {
 	srv := join(t, s, a, wgconf.RoleServer, "laptop", 1)
 	join(t, s, b, wgconf.RoleServer, "other", 2)
 	tok, _ := s.Invite(b, wgconf.RoleConsumer, time.Hour)
-	s.AddMembership(tok, srv.Address, "visitor") // a consumer in b
+	s.AddMembership(tok, srv.Address, "visitor", "") // a consumer in b
 	for name, relayID := range map[string]string{"consumer there": b, "no such relay": "nope"} {
 		if _, err := s.SetPorts(srv.Address, relayID, []int{80}); !errors.Is(err, ErrNotFound) {
 			t.Errorf("%s: %v", name, err)

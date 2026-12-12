@@ -259,3 +259,15 @@ func TestClientsSendTheTokenAndTheRelay(t *testing.T) {
 		t.Errorf("refusal not surfaced: %v", err)
 	}
 }
+
+func TestSecondJoinRefusesAnotherRoleThanExpected(t *testing.T) {
+	tn := newTenants(t)
+	tok := tn.invite(t, tn.b, wgconf.RoleServer)
+	w := call(tn.h, "/v1/memberships", from(tn.laptop), `{"token":"`+tok+`","name":"anna","role":"consumer"}`)
+	if w.Code != 409 || *tn.calls != 0 {
+		t.Fatalf("got %d, reloads %d", w.Code, *tn.calls)
+	}
+	if w := call(tn.h, "/v1/memberships", from(tn.laptop), `{"token":"`+tok+`","name":"anna","role":"server"}`); w.Code != 200 {
+		t.Errorf("matching role: %d %s", w.Code, w.Body)
+	}
+}

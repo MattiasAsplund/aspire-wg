@@ -62,17 +62,23 @@ type Env struct {
 	// AnnouncePorts tells the relay (at the given enrolment URL) which TCP
 	// ports this server publishes. nil disables announcing.
 	AnnouncePorts func(ctx context.Context, relayURL, relayID string, ports []int) error
+
+	// AddMembership asks the relay (over the VPN) to add this machine to
+	// another relay. nil means enroll.AddMembership.
+	AddMembership func(ctx context.Context, relayURL string, req enroll.MembershipRequest) (enroll.MembershipResponse, error)
 }
 
 const usage = `usage: aspire-wg <command>
 
   init intermediate --endpoint host:port [--subnet CIDR]
-  invite --role server|consumer [--ttl 15m] [--url http://host:51821]
+  relay create <label> | list | delete <id>                     (relay)
+  invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http://host:51821]
   serve [--listen :51821]            (relay: enrolment endpoint)
   join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
-  expose [--apphost PATH] [--interval 5s] [--bind ADDR]
+                                     (on an enrolled machine, adds the invite's relay; tunnel up)
+  expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR]
                                      (server: publish the running AppHost's endpoints on the VPN address)
-  revoke <name>                      (relay)
+  revoke [--relay-id ID] <name>      (relay)
   up | down | status
   --reset                            (take the tunnel down and delete this machine's configuration)`
 
@@ -87,6 +93,8 @@ func Run(ctx context.Context, env Env, args []string) error {
 		return cmdReset(env, args[1:])
 	case "init":
 		return cmdInit(env, args[1:])
+	case "relay":
+		return cmdRelay(env, args[1:])
 	case "invite":
 		return cmdInvite(env, args[1:])
 	case "serve":
@@ -224,6 +232,7 @@ func cmdInvite(env Env, args []string) error {
 	role := fs.String("role", "", "server or consumer")
 	ttl := fs.Duration("ttl", 15*time.Minute, "token lifetime")
 	url := fs.String("url", "", "enrolment URL (default http://<relay host>:51821)")
+	relayFlag := fs.String("relay-id", "", "relay to invite to (needed if there are several)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -238,7 +247,7 @@ func cmdInvite(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	relayID, err := s.DefaultRelay()
+	relayID, err := chooseRelay(s, *relayFlag)
 	if err != nil {
 		return err
 	}
@@ -399,22 +408,25 @@ func (e Env) recordEnrolPort(listen string) error {
 }
 
 func cmdRevoke(env Env, args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: revoke <name>")
+	const revokeUsage = "usage: revoke [--relay-id ID] <name>"
+	fs := newFlags("revoke")
+	relayFlag := fs.String("relay-id", "", "relay to revoke from (needed if there are several)")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		return errors.New(revokeUsage)
 	}
-	n, err := loadNetwork(env)
+	name := fs.Arg(0)
+	s, err := relayHost(env)
 	if err != nil {
 		return err
 	}
-	s, err := openStore(env, n)
+	relayID, err := chooseRelay(s, *relayFlag)
 	if err != nil {
 		return err
 	}
-	relayID, err := s.DefaultRelay()
-	if err != nil {
-		return err
-	}
-	if err := s.Revoke(relayID, args[0]); err != nil {
+	if err := s.Revoke(relayID, name); err != nil {
+		if errors.Is(err, relay.ErrNotFound) {
+			return fmt.Errorf("revoke: no member %q in that relay: %w", name, err)
+		}
 		return err
 	}
 	return Reload(env)
@@ -433,7 +445,9 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *relayURL == "" {
+	conf := env.path(iface + ".conf")
+	enrolled := exists(conf)
+	if !enrolled && *relayURL == "" {
 		return errors.New("join: --relay is required")
 	}
 	if *name == "" {
@@ -443,9 +457,8 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 		}
 		*name = h
 	}
-	conf := env.path(iface + ".conf")
-	if exists(conf) {
-		return fmt.Errorf("join: %s already exists; refusing to overwrite", conf)
+	if enrolled {
+		return env.joinAnother(ctx, *relayURL, *pin, enroll.MembershipRequest{Token: token, Name: *name, Role: wgconf.Role(*mode)})
 	}
 	priv, pub, err := env.genKeys()
 	if err != nil {
@@ -485,6 +498,7 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 			return err
 		}
 	}
+	fmt.Fprintf(env.Out, "joined relay %s\n", resp.RelayID)
 	fmt.Fprintf(env.Out, "joined as %s (%s) with address %s\nbring the tunnel up with: aspire-wg up\n", *name, resp.Role, addr)
 	return nil
 }
@@ -532,6 +546,7 @@ func cmdExpose(ctx context.Context, env Env, args []string) error {
 	interval := fs.Duration("interval", 5*time.Second, "how often to look for changed endpoints")
 	bindFlag := fs.String("bind", "", "address to listen on (default: this machine's VPN address)")
 	relayFlag := fs.String("relay", "", "relay enrolment URL to announce ports to (default: http://<relay VPN address>:51821)")
+	relayID := fs.String("relay-id", "", "relay to share the AppHost in (needed if this machine serves several)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -576,9 +591,12 @@ func cmdExpose(ctx context.Context, env Env, args []string) error {
 		if env.AnnouncePorts == nil || relayURL == "" || (announcedOnce && slices.Equal(ports, announcedPorts)) {
 			return
 		}
-		if err := env.AnnouncePorts(ctx, relayURL, "", ports); err != nil {
+		if err := env.AnnouncePorts(ctx, relayURL, *relayID, ports); err != nil {
 			if w := err.Error(); w != lastAnnounceWarning {
 				fmt.Fprintf(env.Out, "warning: could not announce ports to the relay (will retry): %v\n", err)
+				if *relayID == "" && strings.Contains(w, "(409)") {
+					fmt.Fprintln(env.Out, "this machine is a server in several relays: restart expose with --relay-id (printed by join)")
+				}
 				lastAnnounceWarning = w
 			}
 			return

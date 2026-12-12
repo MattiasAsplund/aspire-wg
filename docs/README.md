@@ -308,6 +308,26 @@ The peer is removed from `wg0.conf` and the running interface is updated in plac
 
 ---
 
+## 6. Several relays (one per team or project)
+
+One relay host can hold several **relays**: isolated groups that cannot reach each other. `init` creates one called `default`; with only that one, nothing below is needed.
+
+```bash
+sudo aspire-wg relay create "shop"                       # prints the new relay's ID
+sudo aspire-wg relay list                                # IDs, members, addresses and announced ports
+sudo aspire-wg invite --relay-id <ID> --role consumer    # --relay-id is required once there are several
+sudo aspire-wg revoke --relay-id <ID> <name>
+sudo aspire-wg relay delete <ID>                         # its members lose access at once
+```
+
+A machine that is already enrolled joins another relay by running the `join` command from the new invite, **with its tunnel up**. Its key, address and configuration stay the same, and the request goes through the tunnel. The role can differ between relays.
+
+A server in several relays shares each AppHost in one of them, with one `expose` per AppHost:
+
+```bash
+aspire-wg expose --relay-id <ID> --apphost ./shop/AppHost
+```
+
 # Setting up the server (the developer machine)
 
 The server is the machine running the Aspire AppHost.
@@ -462,11 +482,12 @@ peer <public key>
 
 ```
 aspire-wg init intermediate --endpoint host:port [--subnet CIDR]
-aspire-wg invite --role server|consumer [--ttl 15m] [--url http://host:51821]
+aspire-wg relay create <label> | list | delete <id>
+aspire-wg invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http://host:51821]
 aspire-wg serve [--listen :51821]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
-aspire-wg expose [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
-aspire-wg revoke <name>
+aspire-wg expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
+aspire-wg revoke [--relay-id ID] <name>
 aspire-wg up | down | status
 aspire-wg --reset
 ```
@@ -536,7 +557,9 @@ sudo aspire-wg --reset     # relay
 | `join: ... does not match --relay-key` | The responder is not the relay you expect. Check the endpoint and the key; do not proceed. |
 | `join: invite is for role "x", not "y"` | Wrong invite for this machine. Ask for a new one with the right `--role`. |
 | `join` fails with an invalid/expired token | Tokens are single-use and expire (default 15 min). Issue a new one. |
-| `join: ... wg0.conf already exists` | This machine already joined. `down` and remove the old config deliberately, then re-join. |
+| `join: ... is not an aspire-wg client configuration` | `ASPIRE_WG_DIR` holds a `wg0.conf` that aspire-wg did not write. Move it away deliberately, then join. |
+| `join: cannot reach the relay through the tunnel` | An enrolled machine joins further relays over the VPN: run `aspire-wg up` first. |
+| `expose` warns with `(409)` | This machine is a server in several relays: pass `--relay-id`. |
 | `wg-quick`: `/usr/bin/sudo: Permission denied` | Ubuntu's AppArmor profile. See [Ubuntu](#ubuntu-bring-the-tunnel-up-with-wg-quick). |
 | `wg-quick: Version mismatch: bash 3 detected` | macOS ships an old bash. See [macOS](#macos-install-a-newer-bash). |
 | `status`: `Operation not permitted` | On a server or consumer, use `sudo wg show`. |
@@ -554,7 +577,7 @@ sudo aspire-wg --reset     # relay
 Decisions recorded from the design phase, and what the tool does today:
 
 - **Relay function**: it forwards packets at the WireGuard level. HTTP termination (a reverse proxy with friendly hostnames and TLS) is a wanted extension and is **not implemented**; use the VPN addresses and ports.
-- **Multiple consumers and developers**: many machines can enrol, and the relay keeps relays apart. There are no commands to create further relays yet, so everyone enrolled through the CLI shares the `default` relay.
+- **Multiple consumers and developers**: supported. Each relay is isolated from the others; see [several relays](#6-several-relays-one-per-team-or-project).
 - **Platforms**: the relay is Linux only. Clients rely on `wg` and `wg-quick`. Clients are described for Linux and macOS; the macOS steps have not been tested end to end.
 - **Hostnames**: a DNS record pointing to the relay's fixed IP is used for `--endpoint`. Names such as `dashboard.aspire.example` for services inside the VPN are not provided; use `/etc/hosts` on consumers if wanted.
 - **IPv4 only** subnets; consumers reach TCP ports only.
