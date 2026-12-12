@@ -24,10 +24,7 @@ type Relay struct {
 }
 
 // Member is a device as seen from one relay.
-type Member struct {
-	RelayID string
-	wgconf.Peer
-}
+type Member = wgconf.Member
 
 // newID returns a random (version 4) UUID.
 func (s *Store) newID() (string, error) {
@@ -237,4 +234,21 @@ func (st *state) serving(addr netip.Addr, relayID string) (int, error) {
 		return 0, ErrNotFound
 	}
 	return found, nil
+}
+
+// AllMembers returns every membership of every relay, read in one go.
+func (s *Store) AllMembers() ([]Member, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.load(); err != nil {
+		return nil, err
+	}
+	var out []Member
+	for _, m := range s.st.Memberships {
+		out = append(out, s.st.member(m))
+	}
+	return out, nil
 }
