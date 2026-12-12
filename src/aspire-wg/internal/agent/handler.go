@@ -161,7 +161,7 @@ func reply(w http.ResponseWriter, err error, body any) {
 		return
 	case errors.Is(err, relay.ErrNotFound):
 		status = http.StatusNotFound
-	case errors.Is(err, relay.ErrNotManaged):
+	case errors.Is(err, relay.ErrNotManaged), errors.Is(err, relay.ErrForeignKey):
 		status = http.StatusForbidden
 	case errors.Is(err, relay.ErrNameTaken), errors.Is(err, relay.ErrAlreadyMember):
 		status = http.StatusConflict

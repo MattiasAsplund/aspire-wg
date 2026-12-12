@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -191,6 +193,14 @@ func TestRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	operator := "/v1/relays/" + url.PathEscape(own.ID)
+	token, err := f.store.Invite(own.ID, wgconf.RoleConsumer, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyOperator := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	if _, err := f.store.Redeem(token, "theirs", keyOperator); err != nil {
+		t.Fatal(err)
+	}
 	f.host.events = nil
 	for _, c := range []struct {
 		status             int
@@ -206,6 +216,7 @@ func TestRefusals(t *testing.T) {
 		{400, "PUT", devices, device(keyB, "x", "admin")},
 		{409, "PUT", devices, device(keyB, "laptop", "consumer")},
 		{409, "PUT", devices, device(keyA, "laptop", "server")},
+		{403, "PUT", devices, device(keyOperator, "theirs", "consumer")},
 		{403, "PUT", operator, `{"label":"x"}`},
 		{403, "DELETE", operator, ""},
 		{404, "PUT", operator + "/devices", device(keyB, "x", "consumer")},

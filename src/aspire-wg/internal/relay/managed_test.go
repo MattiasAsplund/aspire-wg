@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"aspirewg/internal/wgconf"
 )
@@ -214,4 +215,54 @@ func TestManagedMarkIsStored(t *testing.T) {
 	if got, _ := again.ManagedRelays(); len(got) != 1 || got[0].ID != idA {
 		t.Errorf("%+v", got)
 	}
+}
+
+// A public key is not a secret. A machine enrolled on the command line must not
+// be taken over, or its access renewed, by someone who only knows its key.
+func TestEnsureDeviceRefusesKeysEnrolledOnTheCommandLine(t *testing.T) {
+	s := managedPair(t)
+	own, err := s.CreateRelay("operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.Invite(own.ID, wgconf.RoleConsumer, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Redeem(token, "theirs", key(7)); err != nil {
+		t.Fatal(err)
+	}
+	prepared := false
+	for _, role := range []wgconf.Role{wgconf.RoleConsumer, wgconf.RoleServer} {
+		_, err := s.EnsureDevice(idA, key(7), "laptop", role, func(netip.Addr) error { prepared = true; return nil })
+		if !errors.Is(err, ErrForeignKey) {
+			t.Errorf("%s: %v", role, err)
+		}
+	}
+	if prepared || len(s.Members(idA)) != 0 || len(s.Members(own.ID)) != 1 {
+		t.Errorf("something changed: %+v", s.st)
+	}
+}
+
+// The other way round: a machine enrolled here stays usable after the operator
+// also adds it to a relay of their own.
+func TestAManagedDeviceStaysOneAfterJoiningAnOperatorRelay(t *testing.T) {
+	s := managedPair(t)
+	m := ensure(t, s, idA, "laptop", 1, wgconf.RoleConsumer)
+	own, err := s.CreateRelay("operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.Invite(own.ID, wgconf.RoleConsumer, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddMembership(token, m.Address, "laptop", wgconf.RoleConsumer); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(s.path, s.subnet, s.now, s.rnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ensure(t, reopened, idB, "laptop", 1, wgconf.RoleConsumer)
 }

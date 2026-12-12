@@ -75,6 +75,52 @@ func cmdLogin(ctx context.Context, env Env, args []string) error {
 	return nil
 }
 
+func cmdRenew(ctx context.Context, env Env, args []string) error {
+	fs := newFlags("renew")
+	address := fs.String("relay-api", "", "address of the relay API")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *address == "" || fs.NArg() > 0 {
+		return errors.New("usage: renew --relay-api URL")
+	}
+	api, err := relayapi.New(*address, nil)
+	if err != nil {
+		return err
+	}
+	tunnel, err := env.currentTunnel()
+	if err != nil {
+		return err
+	}
+	if !tunnel.enrolled {
+		return errors.New("renew: this machine has not joined a relay")
+	}
+	out, err := env.Runner.Run(tunnel.private, "wg", "pubkey")
+	if err != nil {
+		return err
+	}
+	pub := strings.TrimSpace(out)
+	token, err := env.signIn(ctx, api)
+	if err != nil {
+		return err
+	}
+	devices, err := api.Devices(ctx, token)
+	if err != nil {
+		return err
+	}
+	for _, d := range devices {
+		if d.PublicKey != pub {
+			continue
+		}
+		if err := api.Renew(ctx, token, d.ID); err != nil {
+			return err
+		}
+		fmt.Fprintf(env.Out, "access renewed for %q\n", d.Name)
+		return nil
+	}
+	return errors.New("renew: this machine is not one of your devices: join again")
+}
+
 const joinAPIUsage = `usage: join LINK-OR-CODE --relay-api URL [--name NAME]              (a relay you were invited to)
        join --relay-api URL --relay ID --mode server|consumer [--name NAME]   (a relay of your own)`
 

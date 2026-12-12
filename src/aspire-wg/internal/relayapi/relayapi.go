@@ -199,6 +199,27 @@ func (c *Client) Relays(ctx context.Context, token string) ([]Relay, error) {
 	return out.Relays, err
 }
 
+// Device is one of the person's own machines.
+type Device struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	PublicKey string `json:"public_key"`
+}
+
+// Devices lists the person's own machines.
+func (c *Client) Devices(ctx context.Context, token string) ([]Device, error) {
+	var out struct {
+		Devices []Device `json:"devices"`
+	}
+	err := c.call(ctx, http.MethodGet, c.base+"/v1/me/devices", token, nil, &out)
+	return out.Devices, err
+}
+
+// Renew starts a consumer device's hour of access again. It needs a fresh sign-in.
+func (c *Client) Renew(ctx context.Context, token, deviceID string) error {
+	return c.call(ctx, http.MethodPost, c.base+"/v1/me/devices/"+url.PathEscape(deviceID)+"/session", token, nil, nil)
+}
+
 // Join uses a join link's code.
 func (c *Client) Join(ctx context.Context, token, code string) (Relay, error) {
 	var r Relay
@@ -248,6 +269,9 @@ func (c *Client) do(req *http.Request, answer any) error {
 		}
 		json.NewDecoder(io.LimitReader(res.Body, 512)).Decode(&why)
 		return fmt.Errorf("%s %s: %s %s", req.Method, req.URL.Path, res.Status, why.Error)
+	}
+	if answer == nil {
+		return nil
 	}
 	if err := json.NewDecoder(io.LimitReader(res.Body, maxAnswer)).Decode(answer); err != nil {
 		return fmt.Errorf("%s %s: %w", req.Method, req.URL.Path, err)

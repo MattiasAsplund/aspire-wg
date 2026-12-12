@@ -369,10 +369,11 @@ HTTP with JSON bodies. Devices are named by public key, and every change can saf
 | `DELETE /v1/relays/{id}/devices` | `{"public_key"}` | 204 |
 | `PUT /v1/sessions` | `{"public_key"}` | 204. Consumers only. |
 
-Errors: 400 bad input, 403 not the agent's relay, 404 not found, 409 name taken or already a member, 500 the change could not be applied (repeat the request).
+Errors: 400 bad input, 403 not the agent's relay or a command-line key, 404 not found, 409 name taken or already a member, 500 the change could not be applied (repeat the request).
 
 - Adding a device does **not** start a session; ask for one with `PUT /v1/sessions`.
 - A session belongs to the machine, so starting one also renews it in any command-line relay that machine is a consumer in.
+- A key enrolled with `join` on the command line cannot be added through the agent (403). Public keys are not secret, and adding one would let the service give that machine new sessions.
 
 ## 8. Joining through the relay API
 
@@ -386,12 +387,16 @@ sudo aspire-wg join  --relay-api https://relay.example --relay ID --mode server 
 # Someone invited, with the link the developer sent:
 sudo aspire-wg join 'https://relay.example/join#CODE' --relay-api https://relay.example --name laptop
 sudo aspire-wg up
+
+# Later, when the hour has ended:
+sudo aspire-wg renew --relay-api https://relay.example
 ```
 
 - Each command prints a sign-in page. Open it **in a browser on the same machine**: it ends at a port on `127.0.0.1`. On a machine without a browser, forward that port with `ssh -L PORT:127.0.0.1:PORT` (the port is in the address, after `redirect_uri=`).
-- Enrolling needs a new FolkID sign-in each time. A consumer's hour of access starts with it.
+- Enrolling and renewing need a new FolkID sign-in each time. A consumer's hour of access starts with it.
 - The private key is made on the machine and never sent.
-- Making relays and join links, and renewing or removing a machine, are not yet possible from here.
+- `renew` starts a new hour for this machine only, and needs you to be its owner.
+- Removing takes effect at once, open connections included. It, and making relays and join links, is done in the relay service and not yet possible from here.
 
 # Setting up the server (the developer machine)
 
@@ -553,6 +558,7 @@ aspire-wg invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http:
 aspire-wg serve [--listen :51821]
 aspire-wg agent --allow-user NAME|UID [--socket PATH]
 aspire-wg login --relay-api URL
+aspire-wg renew --relay-api URL
 aspire-wg join LINK-OR-CODE --relay-api URL [--name NAME]
 aspire-wg join --relay-api URL --relay ID --mode server|consumer [--name NAME]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
@@ -570,6 +576,7 @@ aspire-wg --reset
 | `serve` | relay | Run the enrolment endpoint (`POST /v1/join`). |
 | `agent` | relay | Let one local user manage relays of its own, over a unix socket. |
 | `login` | server, consumer | Sign in to the relay API and list your relays. |
+| `renew` | consumer | Sign in and start this machine's hour of access again. |
 | `revoke` | relay | Remove a peer and reload WireGuard. |
 | `activate` | relay | Renew a consumer's session. Needs the tunnel up. |
 | `join` | server, consumer | Generate keys, redeem a token, write `wg0.conf`. `<token>` must come first. `--name` defaults to the hostname. |

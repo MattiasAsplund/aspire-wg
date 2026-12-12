@@ -90,13 +90,19 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 	l.background("relay", "serve", "exec aspire-wg serve")
 	l.background("relay", "agent", "exec aspire-wg agent --allow-user "+strconv.Itoa(serviceUID))
 
-	l.sh("relay", `bin=$(echo /usr/lib/postgresql/*/bin); mkdir -p /tmp/pg; chown postgres /tmp/pg
+	l.sh("relay", `# lxc-attach passes on the caller's locale, which the container may lack.
+		export LC_ALL=C.UTF-8
+		bin=$(echo /usr/lib/postgresql/*/bin); mkdir -p /tmp/pg; chown postgres /tmp/pg
 		su postgres -c "$bin/initdb -D /tmp/pg/data --auth=trust >/dev/null && $bin/pg_ctl -D /tmp/pg/data -o '-k /tmp/pg -c listen_addresses=127.0.0.1' -l /tmp/pg/log -w start >/dev/null"`)
 	l.sh("relay", "front init /etc/front "+relayVIP)
 	l.background("relay", "front", "exec front serve /etc/front "+relayVIP)
-	l.background("relay", "api", fmt.Sprintf("exec env DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable "+
-		"KEYCLOAK_URL=http://127.0.0.1:8081 KEYCLOAK_ISSUER=https://%s/realms/folkid RELAY_SECRET=%s RELAY_AGENT_SOCKET=%s "+
-		"setpriv --reuid=%d --regid=%d --clear-groups relay-api", relayVIP, strings.Repeat("s", 32), agentSocket, serviceUID, serviceUID))
+	startAPI := func(tag string) {
+		t.Helper()
+		l.background("relay", tag, fmt.Sprintf("exec env DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable "+
+			"KEYCLOAK_URL=http://127.0.0.1:8081 KEYCLOAK_ISSUER=https://%s/realms/folkid RELAY_SECRET=%s RELAY_AGENT_SOCKET=%s "+
+			"setpriv --reuid=%d --regid=%d --clear-groups relay-api", relayVIP, strings.Repeat("s", 32), agentSocket, serviceUID, serviceUID))
+	}
+	startAPI("api")
 
 	// The machines trust the front's certificate, as they would a public one.
 	cert := l.sh("relay", "cat /etc/front/cert.pem") + "\n"
@@ -182,9 +188,84 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 		t.Errorf("join:\n%s", out)
 	}
 
-	// Deleting the relay ends it at once.
-	call("DELETE", "/v1/relays/"+relayID, "")
+	// The hour ends, and a new sign-in starts it again.
+	address := strings.Split(l.sh("consumer", "awk '/^Address/ {print $3}' /etc/aspire-wg/wg0.conf"), "/")[0]
+	l.sh("relay", "nft delete element inet aspire_wg session { "+address+" }")
 	l.refused("consumer", server, 5000)
+	must("consumer", "bo", "renew --relay-api "+apiURL)
+	l.reaches("consumer", server, 5000, "web")
+
+	// member is the ID of the only consumer person the owner sees as not blocked.
+	member := func() string {
+		t.Helper()
+		var doc struct {
+			Members []struct {
+				ID      string
+				Blocked bool
+			}
+		}
+		if err := json.Unmarshal([]byte(call("GET", "/v1/relays/"+relayID+"/members", "")), &doc); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range doc.Members {
+			if !m.Blocked {
+				return m.ID
+			}
+		}
+		t.Fatalf("no member in %+v", doc)
+		return ""
+	}
+	stream := func() {
+		t.Helper()
+		l.background("consumer", "ticks", "exec curl -sSN --max-time 120 http://"+server+":5000/stream")
+		l.streaming("consumer")
+	}
+
+	// Revoking cuts the connection that is already open.
+	stream()
+	call("DELETE", "/v1/relays/"+relayID+"/members/"+member(), "")
+	l.stalls("consumer")
+	l.refused("consumer", server, 5000)
+	if out, err := signIn("consumer", "bo", 0, join); err == nil {
+		t.Errorf("a revoked person joined again:\n%s", out)
+	}
+
+	// Another person on the same machine, and a revocation that the API does not
+	// live to finish: the agent is away, then the API is killed.
+	must("consumer", "cy", join)
+	l.reaches("consumer", server, 5000, "web")
+	stream()
+	cy := member()
+	l.sh("relay", "pkill -f '[a]spire-wg agent'")
+	status := l.sh("server", fmt.Sprintf("%s -o /dev/null -w '%%{http_code}' -X DELETE -H 'Authorization: Bearer %s' %s/v1/relays/%s/members/%s",
+		curl, ownerToken, apiURL, relayID, cy))
+	if status != "503" {
+		t.Fatalf("revoking without an agent: %s", status)
+	}
+	l.sh("relay", "pkill -x relay-api")
+	l.background("relay", "agent2", "exec aspire-wg agent --allow-user "+strconv.Itoa(serviceUID))
+	eventually(t, "the agent", 15*time.Second, func() error {
+		code, _, err := l.agentCall(serviceUID, "GET", "/v1/relays", "")
+		if err == nil && code != 200 {
+			err = fmt.Errorf("status %d", code)
+		}
+		return err
+	})
+	l.streaming("consumer") // nothing has closed it yet
+	startAPI("api2")
+	l.stalls("consumer")
+	l.refused("consumer", server, 5000)
+	// The same pass leaves what the database does justify: the developer's server.
+	left := l.agent(200, "GET", "/v1/relays/"+relayID+"/devices", "")
+	if strings.Count(left, `"public_key"`) != 1 || !strings.Contains(left, `"role":"server"`) {
+		t.Errorf("after the pass the host has %s", left)
+	}
+
+	// Deleting the relay ends it for the developer too.
+	call("DELETE", "/v1/relays/"+relayID, "")
+	if got := l.sh("relay", "aspire-wg relay list"); strings.Contains(got, relayID) {
+		t.Errorf("relay list:\n%s", got)
+	}
 }
 
 func jsonField(t *testing.T, doc, name string) string {

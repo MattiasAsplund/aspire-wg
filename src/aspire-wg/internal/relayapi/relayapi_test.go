@@ -213,3 +213,27 @@ func TestReportsWhatTheAPIRefuses(t *testing.T) {
 		t.Errorf("%v", err)
 	}
 }
+
+func TestFindsOwnDevicesAndRenewsOne(t *testing.T) {
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		io.WriteString(w, `{"devices":[{"id":"d1","name":"laptop","public_key":"K"}]}`)
+	}))
+	defer srv.Close()
+	c, ctx := client(t, srv.URL), context.Background()
+	devices, err := c.Devices(ctx, "t")
+	if err != nil || len(devices) != 1 || devices[0] != (Device{ID: "d1", Name: "laptop", PublicKey: "K"}) {
+		t.Fatalf("%+v %v", devices, err)
+	}
+	if err := c.Renew(ctx, "t", "d1"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(requests, "\n") != "GET /v1/me/devices Bearer t\nPOST /v1/me/devices/d1/session Bearer t" {
+		t.Errorf("%q", requests)
+	}
+}

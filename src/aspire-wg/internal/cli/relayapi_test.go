@@ -20,6 +20,7 @@ type fakeRelayAPI struct {
 	address  string
 	relayKey string
 	role     string // forced on the enrolment answer, when set
+	mine     string // the public key the API lists as the person's device
 }
 
 func newFakeRelayAPI(t *testing.T) *fakeRelayAPI {
@@ -47,6 +48,11 @@ func newFakeRelayAPI(t *testing.T) *fakeRelayAPI {
 			req.Role = f.role
 		}
 		switch r.URL.Path {
+		case "/v1/me/devices":
+			reply(w, map[string]any{"devices": []map[string]string{{"id": "d-other", "name": "phone", "public_key": "other"},
+				{"id": "d-mine", "name": "laptop", "public_key": f.mine}}})
+		case "/v1/me/devices/d-mine/session":
+			w.WriteHeader(http.StatusNoContent)
 		case "/v1/me":
 			reply(w, map[string]string{"id": "p1", "name": "Test Person"})
 		case "/v1/relays":
@@ -228,5 +234,49 @@ func TestJoinWritesNothingWhenTheAnswerIsNotWhatWasAsked(t *testing.T) {
 	}
 	if exists(env.path("wg0.conf")) || exists(env.path("vpn-address")) {
 		t.Error("wrote configuration")
+	}
+}
+
+func TestRenewStartsThisMachinesHourAgain(t *testing.T) {
+	f := newFakeRelayAPI(t)
+	env, _, out := relayEnv(t)
+	if err := runCLI(env, "join", "CODE", "--relay-api", f.url, "--name", "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	pub := f.calls[1][strings.Index(f.calls[1], `"public_key":"`)+14:]
+	f.mine = pub[:strings.Index(pub, `"`)]
+	f.calls = nil
+	if err := runCLI(env, "renew", "--relay-api", f.url); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(f.calls, "|") != "GET /v1/me/devices|POST /v1/me/devices/d-mine/session" || f.signIns != 2 {
+		t.Errorf("%q, %d sign-ins", f.calls, f.signIns)
+	}
+	if !strings.Contains(out(), "renewed") {
+		t.Errorf("output:\n%s", out())
+	}
+}
+
+func TestRenewRefuses(t *testing.T) {
+	f := newFakeRelayAPI(t)
+	env, _, _ := relayEnv(t)
+	// Not enrolled: nothing to renew, and nobody is asked to sign in.
+	if err := runCLI(env, "renew", "--relay-api", f.url); err == nil || f.signIns != 0 {
+		t.Errorf("%v, %d sign-ins", err, f.signIns)
+	}
+	if err := runCLI(env, "renew"); err == nil {
+		t.Error("without the API")
+	}
+	// Enrolled, but not as this person's device.
+	if err := runCLI(env, "join", "CODE", "--relay-api", f.url, "--name", "laptop"); err != nil {
+		t.Fatal(err)
+	}
+	f.mine = "someone elses key"
+	f.calls = nil
+	if err := runCLI(env, "renew", "--relay-api", f.url); err == nil || !strings.Contains(err.Error(), "join") {
+		t.Errorf("%v", err)
+	}
+	if len(f.calls) != 1 {
+		t.Errorf("%q", f.calls)
 	}
 }

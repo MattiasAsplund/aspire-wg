@@ -83,6 +83,7 @@ const usage = `usage: aspire-wg <command>
   join LINK-OR-CODE --relay-api URL [--name NAME]
   join --relay-api URL --relay ID --mode server|consumer [--name NAME]
   login --relay-api URL
+  renew --relay-api URL              (consumer: start this machine's hour of access again)
                                      (on an enrolled machine, adds the invite's relay; tunnel up)
   expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR]
                                      (server: publish the running AppHost's endpoints on the VPN address)
@@ -117,6 +118,8 @@ func Run(ctx context.Context, env Env, args []string) error {
 		return cmdJoin(ctx, env, args[1:])
 	case "login":
 		return cmdLogin(ctx, env, args[1:])
+	case "renew":
+		return cmdRenew(ctx, env, args[1:])
 	case "revoke":
 		return cmdRevoke(env, args[1:])
 	case "activate":

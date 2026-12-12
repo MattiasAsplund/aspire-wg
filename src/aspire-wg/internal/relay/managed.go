@@ -117,6 +117,9 @@ func (s *Store) EnsureDevice(relayID, publicKey, name string, role wgconf.Role, 
 			return ErrNotFound
 		}
 		addr, known := s.st.address(publicKey)
+		if known && !s.st.enrolledByUs(publicKey) {
+			return ErrForeignKey
+		}
 		if known {
 			for _, m := range s.st.Memberships {
 				if m.RelayID == relayID && m.Address == addr {
@@ -143,7 +146,7 @@ func (s *Store) EnsureDevice(relayID, publicKey, name string, role wgconf.Role, 
 			if err := prepare(addr); err != nil {
 				return err
 			}
-			s.st.Devices = append(s.st.Devices, device{PublicKey: publicKey, Address: addr})
+			s.st.Devices = append(s.st.Devices, device{PublicKey: publicKey, Address: addr, Managed: true})
 		}
 		m := membership{RelayID: relayID, Address: addr, Role: role, Name: name}
 		s.st.Memberships = append(s.st.Memberships, m)
@@ -220,4 +223,12 @@ func (s *Store) ManagedConsumer(publicKey string) (netip.Addr, error) {
 		return ErrNotFound
 	})
 	return out, err
+}
+
+// ErrForeignKey refuses a public key the operator enrolled: keys are not
+// secret, so knowing one must not give any say over its machine.
+var ErrForeignKey = errors.New("relay: this key belongs to a machine enrolled on the command line")
+
+func (st *state) enrolledByUs(publicKey string) bool {
+	return slices.ContainsFunc(st.Devices, func(d device) bool { return d.PublicKey == publicKey && d.Managed })
 }

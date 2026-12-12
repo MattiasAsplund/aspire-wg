@@ -39,6 +39,7 @@ aspire-wg invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http:
 aspire-wg serve [--listen :51821]
 aspire-wg agent --allow-user NAME|UID [--socket PATH]
 aspire-wg login --relay-api URL
+aspire-wg renew --relay-api URL
 aspire-wg join LINK-OR-CODE --relay-api URL [--name NAME]
 aspire-wg join --relay-api URL --relay ID --mode server|consumer [--name NAME]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
@@ -57,8 +58,8 @@ State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `privat
 - `internal/wgconf`: pure generation of WireGuard configs, address allocation and the `nft` rules.
 - `internal/relay`: persistent store of devices, relays, memberships and invites (file-locked JSON).
 - `internal/enroll`: the join protocol, HTTP handler and client.
-- `internal/relayapi`: client of the FolkID Relay API (which lives in `asplund-software`): FolkID sign-in (PKCE, loopback redirect) and enrolment. It talks HTTPS only, or HTTP to this machine. A join link carries its code after `#`; this is an accepted exception to keeping secrets out of URLs, as the fragment is not sent to a server.
-- `internal/agent`: the HTTP API on a unix socket through which another local service manages relays; peer-credential check (Linux). It uses only the store's managed operations (`relay/managed.go`), so it cannot touch relays made on the command line.
+- `internal/relayapi`: client of the FolkID Relay API (which lives in `asplund-software`): FolkID sign-in (PKCE, loopback redirect), enrolment and renewal. It talks HTTPS only, or HTTP to this machine. A join link carries its code after `#`; this is an accepted exception to keeping secrets out of URLs, as the fragment is not sent to a server.
+- `internal/agent`: the HTTP API on a unix socket through which another local service manages relays; peer-credential check (Linux). It uses only the store's managed operations (`relay/managed.go`), so it cannot touch relays made on the command line, and it refuses public keys enrolled there (only devices it enrolled itself, marked `managed` in the state).
 - `internal/discover`: parses `aspire describe` JSON into exposable endpoints (fixture in `testdata/`).
 - `internal/forward`: the loopback-to-VPN-address TCP forwarder.
 
