@@ -115,14 +115,3 @@ func TestNamesAreUniqueWithinARelayOnly(t *testing.T) {
 		t.Fatalf("same relay: %v", err)
 	}
 }
-
-// The firewall does not know about relays yet, so only the default relay may
-// reach the WireGuard configuration.
-func TestPeersListsOnlyTheDefaultRelay(t *testing.T) {
-	s, _, _ := newStore(t)
-	join(t, s, newRelay(t, s, "other"), wgconf.RoleServer, "stranger", 1)
-	join(t, s, home(t, s), wgconf.RoleServer, "dev", 2)
-	if got := s.Peers(); len(got) != 1 || got[0].Name != "dev" {
-		t.Fatalf("peers: %+v", got)
-	}
-}

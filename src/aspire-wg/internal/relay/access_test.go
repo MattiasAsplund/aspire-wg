@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"errors"
 	"os"
 	"slices"
 	"testing"
@@ -18,8 +19,8 @@ func TestStoredMembershipsCompileToIsolatedAccess(t *testing.T) {
 	s.SetPorts(srvA.Address, a, []int{5000})
 	s.SetPorts(srvB.Address, b, []int{6000})
 
-	members, err := s.AllMembers()
-	if err != nil {
+	var members []Member
+	if err := s.WithMembers(func(m []Member) error { members = m; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	want := []wgconf.Grant{
@@ -30,11 +31,17 @@ func TestStoredMembershipsCompileToIsolatedAccess(t *testing.T) {
 		t.Fatalf("got %v\nwant %v", got, want)
 	}
 
+	boom := errors.New("boom")
+	if err := s.WithMembers(func([]Member) error { return boom }); !errors.Is(err, boom) {
+		t.Errorf("the callback's error is lost: %v", err)
+	}
+
 	// An unreadable state must be reported, not passed off as "no members".
 	if err := os.WriteFile(path, []byte("garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.AllMembers(); err == nil {
-		t.Fatalf("no error, members %v", got)
+	called := false
+	if err := s.WithMembers(func([]Member) error { called = true; return nil }); err == nil || called {
+		t.Fatalf("err=%v called=%v", err, called)
 	}
 }

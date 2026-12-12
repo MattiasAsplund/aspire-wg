@@ -241,24 +241,6 @@ func (s *Store) Revoke(relayID, name string) error {
 	return s.save()
 }
 
-// Peers lists the members of the default relay. The firewall does not know
-// about relays yet, so no other device may reach the WireGuard configuration.
-func (s *Store) Peers() []wgconf.Peer {
-	unlock, err := s.lock()
-	if err != nil {
-		return nil
-	}
-	defer unlock()
-	if s.load() != nil {
-		return nil
-	}
-	var peers []wgconf.Peer
-	for _, m := range s.st.members(s.st.DefaultRelay) {
-		peers = append(peers, m.Peer)
-	}
-	return peers
-}
-
 func (s *Store) save() error {
 	s.st.Version, s.st.Peers = stateVersion, peersNote
 	b, err := json.MarshalIndent(s.st, "", "  ")

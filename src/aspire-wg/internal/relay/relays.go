@@ -236,19 +236,22 @@ func (st *state) serving(addr netip.Addr, relayID string) (int, error) {
 	return found, nil
 }
 
-// AllMembers returns every membership of every relay, read in one go.
-func (s *Store) AllMembers() ([]Member, error) {
+// WithMembers calls fn with every membership of every relay, and holds the
+// store's lock until fn returns: nothing changes while fn applies what it was
+// given, so an older state can never be applied after a newer one. fn must not
+// call the store.
+func (s *Store) WithMembers(fn func([]Member) error) error {
 	unlock, err := s.lock()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer unlock()
 	if err := s.load(); err != nil {
-		return nil, err
+		return err
 	}
-	var out []Member
+	var members []Member
 	for _, m := range s.st.Memberships {
-		out = append(out, s.st.member(m))
+		members = append(members, s.st.member(m))
 	}
-	return out, nil
+	return fn(members)
 }

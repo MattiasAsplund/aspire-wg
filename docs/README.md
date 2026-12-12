@@ -62,9 +62,9 @@ Any number of servers and consumers can join one relay.
 - **Topology**: hub and spoke. The relay is the hub.
 - **Addressing**: one private IPv4 subnet, default `10.88.0.0/24`, interface `wg0`. The relay takes the first host address (`10.88.0.1`); peers get the lowest free address after it. The subnet may be changed at `init` (no smaller than a `/29`).
 - **Keys**: each machine generates its own key pair locally. Private keys never leave the machine; only public keys are sent to the relay.
-- **Relay config**: one `[Peer]` per client with `AllowedIPs` restricted to that client's `/32`. IP forwarding is enabled (`net.ipv4.ip_forward=1`) and an `nft` table `inet aspire_wg` is installed when the interface comes up and removed when it goes down.
+- **Relay config**: one `[Peer]` per client with `AllowedIPs` restricted to that client's `/32`. An `nft` table `inet aspire_wg` is loaded before the interface comes up (`PreUp`) and removed when it goes down, and IP forwarding is enabled (`net.ipv4.ip_forward=1`).
 - **Client config**: one `[Peer]` pointing at the relay, with `AllowedIPs` set to the VPN subnet and `PersistentKeepalive = 25` so NAT mappings stay open.
-- **Firewall on the relay**: forwarding is **dropped by default**; replies to allowed traffic (`established,related`) are accepted; **consumers may reach servers only**, optionally only on an allow-list of TCP ports (`--ports`). Server-to-consumer connections, consumer-to-consumer and server-to-server traffic are all dropped.
+- **Firewall on the relay**: between peers, **a consumer may reach only the TCP ports that a server in the same relay has announced for it**. Everything else between peers is dropped, and removing a grant also stops open connections. On the relay host itself, peers may reach only the enrolment endpoint and ping. Traffic that does not use the VPN interface is left alone.
 
 ## What aspire-wg adds beyond plain WireGuard
 
@@ -135,7 +135,7 @@ Every `aspire-wg` command must see the same value, including `expose` in another
 
 Creating the interface still needs root, so `up` and `down` need a user who may use `sudo`, in a terminal where it can ask for the password. `aspire-wg status` reads the interface without raising its privileges, so it fails with `Operation not permitted` and tells you to run `sudo wg show`.
 
-> **Warning:** `wg-quick` runs the `PostUp` and `PostDown` commands in `wg0.conf` as root. With the file in your own directory, any program running as you can change it and get root the next time you run `aspire-wg up` or `down`. If that matters on a machine, leave `ASPIRE_WG_DIR` unset and use `sudo` as on the relay. Do not give your user ownership of `/etc/aspire-wg`.
+> **Warning:** `wg-quick` runs the `PreUp`, `PostUp` and `PostDown` commands in `wg0.conf` as root. With the file in your own directory, any program running as you can change it and get root the next time you run `aspire-wg up` or `down`. If that matters on a machine, leave `ASPIRE_WG_DIR` unset and use `sudo` as on the relay. Do not give your user ownership of `/etc/aspire-wg`.
 
 ### Ubuntu: bring the tunnel up with `wg-quick`
 
@@ -163,7 +163,7 @@ sudo wg show
 
 Take the tunnel down before `--reset`: `--reset` cannot do it here, and it deletes nothing if that fails. It also does not delete the copy in `/etc/wireguard/`.
 
-The copy is owned by root, so programs running as you cannot change what `wg-quick` runs. Check the file before copying it again; it should contain no `PostUp` or `PostDown` lines.
+The copy is owned by root, so programs running as you cannot change what `wg-quick` runs. Check the file before copying it again; it should contain no `PreUp`, `PostUp` or `PostDown` lines.
 
 ### macOS: install a newer bash
 
@@ -208,16 +208,16 @@ sudo aspire-wg --reset     # sudo does not pass ASPIRE_WG_DIR on, so this resets
 |---|---|---|
 | Relay | inbound **UDP 51820** (or the port you chose in `--endpoint`) | WireGuard |
 | Relay | inbound **TCP 51821** | Enrolment endpoint (`serve`) |
+| Relay | **TCP 51821** on the VPN interface | Servers announce their ports (the relay's own rules allow this) |
 | Server, consumer | outbound UDP to the relay | WireGuard tunnel |
 | Server, consumer | outbound TCP to the relay's 51821 | One-time enrolment |
 
-Open these in the relay's host firewall and in any cloud security group. Once every machine is enrolled you can close TCP 51821 and run `serve` only when you need to enrol someone.
+Open these in the relay's host firewall and in any cloud security group. Once every machine is enrolled you can close public TCP 51821, but **keep `serve` running**: servers announce their ports to it, and it reapplies the firewall every 30 seconds.
 
 ## Information to gather first
 
 - The relay's public DNS name or IP, and the WireGuard port (default `51820`).
 - A name for each machine (letters/digits, for example `dev-anna`, `tester-bo`). Names identify peers for `revoke`.
-- Which TCP ports consumers should reach (optional; see `--ports`).
 
 ---
 
@@ -228,12 +228,13 @@ The relay is a Linux host with a public IP.
 ## 1. Initialise
 
 ```bash
-sudo aspire-wg init intermediate --endpoint relay.example.com:51820 --ports 5000,17000
+sudo aspire-wg init intermediate --endpoint relay.example.com:51820
 ```
 
 - `--endpoint host:port` (required): how clients reach the relay. The port is also the WireGuard listen port.
 - `--subnet CIDR` (default `10.88.0.0/24`): the VPN subnet. IPv4, no smaller than `/29`.
-- `--ports a,b,c` (optional): TCP ports consumers may reach on servers. **Omit it to allow all ports**, which is convenient but weaker, because Aspire picks different ports per project and run. If your AppHost uses fixed ports, list them.
+
+There is no port list to configure: the relay opens nothing by itself. `expose` announces the ports it forwards, and consumers may reach exactly those on that server. `--ports auto` is still accepted and changes nothing; fixed port lists were removed.
 
 This creates `/etc/aspire-wg/` containing `private.key`, `wg0.conf`, `network.json` and `state.json` (all mode `0600`) and prints the relay's **public key**:
 
@@ -251,7 +252,7 @@ sudo aspire-wg up
 sudo aspire-wg status
 ```
 
-This runs `wg-quick up` on the generated `wg0.conf`, enables IP forwarding and installs the default-deny `nft` firewall.
+This runs `wg-quick up` on the generated `wg0.conf`, which loads the `nft` firewall and enables IP forwarding.
 
 ## 3. Start the enrolment endpoint
 
@@ -420,7 +421,7 @@ On Ubuntu, replace `aspire-wg up` with [the `wg-quick` steps](#ubuntu-bring-the-
 
 With the developer's `expose` running, open the URLs in a browser, for example `http://10.88.0.2:17000` for the Aspire dashboard.
 
-Only TCP traffic to **servers**, and only on allow-listed ports if the relay was initialised with `--ports`, passes the relay. You cannot reach other consumers or the relay's own services through the tunnel.
+Only TCP traffic to **ports announced by servers** passes the relay. You cannot reach other consumers or the relay's own services through the tunnel.
 
 For `https` endpoints the certificate is issued for `localhost`, so the browser warns about a name mismatch. Accept the warning for the development certificate, or prefer the `http` endpoint where one exists.
 
@@ -444,7 +445,6 @@ On an Ubuntu server or consumer, use [`sudo wg-quick up wg0` and `down wg0`](#ub
 | Stop sharing | dev machine | Ctrl+C `expose`, `aspire stop`, `aspire-wg down` |
 | Add a tester | relay | `sudo aspire-wg invite --role consumer` |
 | Remove a tester | relay | `sudo aspire-wg revoke <name>` |
-| Restrict ports | relay | Chosen at `init` only; there is no command to change it (see [limitations](#limitations-and-open-questions)) |
 
 `status` output per peer:
 
@@ -461,7 +461,7 @@ peer <public key>
 # Command reference
 
 ```
-aspire-wg init intermediate --endpoint host:port [--subnet CIDR] [--ports 5000,17000]
+aspire-wg init intermediate --endpoint host:port [--subnet CIDR]
 aspire-wg invite --role server|consumer [--ttl 15m] [--url http://host:51821]
 aspire-wg serve [--listen :51821]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
@@ -492,11 +492,11 @@ State lives in `/etc/aspire-wg` on the relay, and in the directory named by `ASP
 | `private.key` | all | This machine's WireGuard private key. Never copy it. |
 | `wg0.conf` | all | Generated WireGuard configuration. Rewritten by the relay when peers change. |
 | `vpn-address` | server | This machine's VPN address and mask. Not secret. |
-| `network.json` | relay | Subnet, endpoint, listen port, relay public key, allowed ports. |
+| `network.json` | relay | Subnet, endpoint, listen port, relay public key, `serve` port. |
 | `state.json` | relay | Devices, relays, memberships and hashed invites (file-locked). |
 | `state.json.v1` | relay | Copy of the old `state.json`, written when upgrading. |
 
-**Upgrading a relay:** stop `serve`, replace the binary and start `serve` again. The first command converts `state.json`. An older `serve` that is left running can no longer read it. To go back, stop `serve`, restore the old binary and copy `state.json.v1` over `state.json`; anything changed since the upgrade is lost.
+**Upgrading a relay:** stop `serve`, replace the binary and start `serve` again. It converts `state.json`, rewrites `wg0.conf` and replaces the firewall on the running tunnel, so start it before the next `aspire-wg up`. A relay set up with a fixed `--ports` list, or without `--ports`, now opens only announced ports. An older `serve` that is left running can no longer read the state. To go back, stop `serve`, restore the old binary and copy `state.json.v1` over `state.json`; anything changed since the upgrade is lost.
 
 All files are written with mode `0600`, except `vpn-address` (`0644`).
 
@@ -521,8 +521,8 @@ sudo aspire-wg --reset     # relay
 # Security considerations
 
 - WireGuard authenticates and encrypts everything between peers. The relay is the router, so treat it as trusted infrastructure.
-- Aspire dashboards and services are often unauthenticated in development. **The VPN is then the only access control.** Give each person their own key (one invite per machine), revoke when finished, and use `--ports` to expose as little as possible.
-- Default-deny forwarding: consumers can reach servers only; nothing can initiate connections to consumers.
+- Aspire dashboards and services are often unauthenticated in development. **The VPN is then the only access control.** Give each person their own key (one invite per machine), revoke when finished.
+- Default-deny between peers: consumers reach only announced ports; nothing can initiate connections to consumers. If the relay cannot apply its state, it closes all access and retries.
 - `expose` never listens on a wildcard address, always forwards to `127.0.0.1`, and never reads secrets from the describe output.
 - Enrolment is plain HTTP. Always pass `--relay-key` and `--mode` (the `invite` output includes both), and keep token lifetimes short. Tokens are single-use and stored hashed.
 - Only the relay's UDP WireGuard port and TCP enrolment port face the Internet.
@@ -542,7 +542,7 @@ sudo aspire-wg --reset     # relay
 | `status`: `Operation not permitted` | On a server or consumer, use `sudo wg show`. |
 | `no configuration in /etc/aspire-wg (run init or join first)` | `ASPIRE_WG_DIR` is not set in this shell, or you ran the command with `sudo`. |
 | `status` shows `no handshake` | UDP 51820 is blocked, the endpoint is wrong, or `up` has not been run on the relay. |
-| Consumer cannot open a URL | Is `expose` running? Is the port in the relay's `--ports` list? `status` on both sides should show recent handshakes. |
+| Consumer cannot open a URL | Are `expose` and the relay's `serve` running? Is the port listed (`sudo nft list set inet aspire_wg access`)? `status` on both sides should show recent handshakes. A warning in the `serve` log means access is closed until the problem is fixed. |
 | `expose: --bind must be a specific address` | Wildcards are refused on purpose. |
 | `expose: no VPN address` | Run `join` first. If this server joined with an earlier version, pass `--bind <vpn address>` and `--relay http://<relay VPN address>:51821`. |
 | `warning: could not read AppHost state` | `aspire describe` failed (AppHost not running, or wrong directory). Existing forwards are kept; pass `--apphost`. |
@@ -554,11 +554,10 @@ sudo aspire-wg --reset     # relay
 Decisions recorded from the design phase, and what the tool does today:
 
 - **Relay function**: it forwards packets at the WireGuard level. HTTP termination (a reverse proxy with friendly hostnames and TLS) is a wanted extension and is **not implemented**; use the VPN addresses and ports.
-- **Multiple consumers and developers**: supported. Many servers and consumers can enrol on one relay; every consumer can reach every server (within `--ports`).
+- **Multiple consumers and developers**: many machines can enrol, and the relay keeps relays apart. There are no commands to create further relays yet, so everyone enrolled through the CLI shares the `default` relay.
 - **Platforms**: the relay is Linux only. Clients rely on `wg` and `wg-quick`. Clients are described for Linux and macOS; the macOS steps have not been tested end to end.
 - **Hostnames**: a DNS record pointing to the relay's fixed IP is used for `--endpoint`. Names such as `dashboard.aspire.example` for services inside the VPN are not provided; use `/etc/hosts` on consumers if wanted.
-- **IPv4 only** subnets; TCP only for the `--ports` allow-list.
-- **Ports are set at `init`**: there is no command to change the allow-list afterwards.
+- **IPv4 only** subnets; consumers reach TCP ports only.
 - **Direct peer-to-peer** (relay only as rendezvous) is a possible future optimisation.
 
 Everything in this guide is covered by behaviour in `src/aspire-wg/`; run `go test ./...` there to verify your build.

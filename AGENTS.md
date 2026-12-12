@@ -8,7 +8,7 @@
 
 Three kinds of machine take part in one VPN (default subnet `10.88.0.0/24`, interface `wg0`):
 
-- **Relay ("intermediate")**: a publicly reachable host that runs WireGuard as the hub. It holds the peer list, hands out addresses (the relay itself takes the first host address), and enforces an `nft` firewall: forwarding is dropped by default, replies are allowed, and **consumers may reach servers only**, optionally only on an allow-listed set of TCP ports (`--ports`). Peers cannot reach each other otherwise.
+- **Relay ("intermediate")**: a publicly reachable host that runs WireGuard as the hub. It holds the peer list, hands out addresses (the relay itself takes the first host address), and enforces an `nft` firewall: between peers, **consumers may reach only the ports that servers in the same relay announced**; on the relay host, peers reach only the enrolment port and ping. Traffic not using `wg0` is not filtered.
 - **Server**: the machine running the Aspire AppHost. It joins the VPN and runs `expose`, which publishes the AppHost's loopback HTTP(S) endpoints on its VPN address.
 - **Consumer**: a machine (for example a tester's or a colleague's) that joins the VPN to open those endpoints.
 
@@ -16,9 +16,13 @@ Three kinds of machine take part in one VPN (default subnet `10.88.0.0/24`, inte
 
 The relay admin creates a single-use, time-limited invite token for a role (`invite --role server|consumer`; tokens are stored only as SHA-256 hashes). A new machine runs `join <token> --relay URL --name NAME`, generates its own key pair locally (the private key never leaves the machine), and sends only its public key to the relay's plain-HTTP enrolment endpoint (`serve`, port 51821, `POST /v1/join`). The relay registers the peer, reloads WireGuard without dropping tunnels, and returns the address, subnet and endpoint. `--relay-key` pins the relay's public key and `--mode` pins the expected role, so a client refuses a mismatching relay or invite. `revoke <name>` removes a peer.
 
-### Ephemeral ports (`--ports auto`)
+### Announced ports
 
-Aspire picks its endpoint ports at random on every run, so a static `--ports` list cannot match them. With `init intermediate --ports auto` the relay opens nothing by default; `expose` announces the ports it actually forwards (`POST /v1/ports` to the relay's VPN address, only when the set changes, retried on failure, cleared on exit). The relay identifies the server by its WireGuard source address, accepts the call only on its own VPN address, stores the ports per server peer and re-applies the firewall: each server is reachable by consumers on exactly its announced ports.
+Aspire picks its endpoint ports at random on every run, so there is no static port list. The relay opens nothing by default; `expose` announces the ports it actually forwards (`POST /v1/ports` to the relay's VPN address, only when the set changes, retried on failure, cleared on exit). The relay identifies the server by its WireGuard source address, accepts the call only on its own VPN address, stores the ports per server and relay and re-applies the firewall.
+
+### Applying state
+
+`wgconf.Access` turns memberships into allowed (consumer, server, port) combinations, which live in the nft set `access`; replies are checked against it too, so removing one stops open connections. `cli.Reload` holds the state lock while it writes `wg0.conf` (the firewall as inline `PreUp` commands), applies the firewall and then syncs WireGuard. On any failure it withdraws all grants. `serve` reconciles at start and every 30 s.
 
 ### Exposing the AppHost
 
@@ -27,7 +31,7 @@ Aspire picks its endpoint ports at random on every run, so a static `--ports` li
 ## Commands
 
 ```
-aspire-wg init intermediate --endpoint host:port [--subnet CIDR] [--ports 5000,17000|auto]
+aspire-wg init intermediate --endpoint host:port [--subnet CIDR]
 aspire-wg invite --role server|consumer [--ttl 15m] [--url http://host:51821]
 aspire-wg serve [--listen :51821]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
@@ -36,7 +40,7 @@ aspire-wg revoke <name>
 aspire-wg up | down | status
 ```
 
-State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `private.key`, `wg0.conf`, and on the relay `network.json` and `state.json`. Files are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. The CLI and firewall only use the default relay so far. `up`, `down` and `status` wrap `wg-quick` and `wg show`. The tool needs `wg`, `wg-quick` and, on the relay, `nft`; `expose` needs the `aspire` CLI.
+State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `private.key`, `wg0.conf`, and on the relay `network.json` and `state.json`. Files are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. The CLI only uses the default relay so far. `up`, `down` and `status` wrap `wg-quick` and `wg show`. The tool needs `wg`, `wg-quick` and, on the relay, `nft`; `expose` needs the `aspire` CLI.
 
 ## Code layout (`src/aspire-wg/`)
 

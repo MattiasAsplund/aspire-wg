@@ -28,10 +28,16 @@ type fakeRunner struct {
 	calls []call
 	n     byte
 	fail  map[string]error
+	hook  func(call) error // optional, runs before the fake's own behaviour
 }
 
 func (f *fakeRunner) Run(stdin, name string, args ...string) (string, error) {
 	f.calls = append(f.calls, call{stdin, name, args})
+	if f.hook != nil {
+		if err := f.hook(call{stdin, name, args}); err != nil {
+			return "", err
+		}
+	}
 	if err := f.fail[name]; err != nil {
 		return "", err
 	}
@@ -146,12 +152,16 @@ func TestInitRefusesToOverwrite(t *testing.T) {
 	}
 }
 
-func TestInitPortsAppearInFirewall(t *testing.T) {
-	env, _, _ := newEnv(t)
-	initRelay(t, env, "--ports", "5000,17000")
-	// firewall is only emitted once both roles exist; ports are stored in network.json
-	if !strings.Contains(read(t, filepath.Join(env.Dir, "network.json")), "17000") {
-		t.Fatal("ports not stored")
+func TestInitRefusesFixedPortLists(t *testing.T) {
+	for _, ports := range []string{"5000", "5000,17000", "auto,80"} {
+		env, _, _ := newEnv(t)
+		err := Run(context.Background(), env, []string{"init", "intermediate", "--endpoint", "x:1", "--ports", ports})
+		if err == nil || !strings.Contains(err.Error(), "announce") {
+			t.Errorf("--ports %s: %v", ports, err)
+		}
+		if exists(env.path("private.key")) {
+			t.Errorf("--ports %s: initialised anyway", ports)
+		}
 	}
 }
 
@@ -541,7 +551,7 @@ func TestExposeBindFlagOverridesConfig(t *testing.T) {
 	}
 }
 
-// Firewall rules live in PostUp, which `wg syncconf` never re-runs, so a
+// Firewall rules load from PreUp, which `wg syncconf` never re-runs, so a
 // reload must re-apply them or peers enrolled after `up` are never allowed.
 func TestReloadReappliesFirewallWithEnrolledPeers(t *testing.T) {
 	relayEnv, relayRun, relayOut := newEnv(t)
@@ -564,7 +574,8 @@ func TestReloadReappliesFirewallWithEnrolledPeers(t *testing.T) {
 			last = c.stdin
 		}
 	}
-	for _, want := range []string{"delete table inet aspire_wg", "policy drop", "ip saddr { 10.88.0.3 } ip daddr { 10.88.0.2 }", "accept"} {
+	// Enrolled but nothing announced: the table is applied and grants nothing.
+	for _, want := range []string{"flush set inet aspire_wg access", "add rule inet aspire_wg peers drop"} {
 		if !strings.Contains(last, want) {
 			t.Errorf("firewall script lacks %q:\n%s", want, last)
 		}
@@ -681,22 +692,16 @@ func TestExposeWithoutVPNConfigDoesNotAnnounce(t *testing.T) {
 	}
 }
 
-func TestInitPortsAutoSwitchesRelayToAnnouncedPorts(t *testing.T) {
+// Existing instructions pass --ports auto; it is now the only behaviour.
+func TestInitStillAcceptsPortsAuto(t *testing.T) {
 	env, _, _ := newEnv(t)
 	initRelay(t, env, "--ports", "auto")
-	nb := read(t, filepath.Join(env.Dir, "network.json"))
-	if !strings.Contains(nb, `"AutoPorts": true`) || strings.Contains(nb, `"Ports": [`) {
-		t.Errorf("network.json:\n%s", nb)
-	}
-	if err := Run(context.Background(), env, []string{"init", "intermediate", "--endpoint", "x:1", "--ports", "auto,80"}); err == nil {
-		t.Error("auto cannot be combined with a list")
-	}
 }
 
 // Whole path on the relay: an announcement over the (fake) VPN reaches the firewall.
 func TestAnnouncedPortsReachTheRelayFirewall(t *testing.T) {
 	relayEnv, relayRun, relayOut := newEnv(t)
-	initRelay(t, relayEnv, "--ports", "auto")
+	initRelay(t, relayEnv)
 	h, _ := ServeHandler(relayEnv)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
@@ -717,7 +722,7 @@ func TestAnnouncedPortsReachTheRelayFirewall(t *testing.T) {
 		}
 		return last
 	}
-	if strings.Contains(lastScript(), "ip saddr") {
+	if strings.Contains(lastScript(), "add element") {
 		t.Fatalf("nothing announced yet, nothing may be open:\n%s", lastScript())
 	}
 	// Deliver the announcement as the server's VPN address.
@@ -725,7 +730,7 @@ func TestAnnouncedPortsReachTheRelayFirewall(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/ports", body)
 	req.RemoteAddr = "10.88.0.2:5555"
 	h.ServeHTTP(httptest.NewRecorder(), req)
-	if want := "ip saddr { 10.88.0.3 } ip daddr 10.88.0.2 tcp dport { 43121 } accept"; !strings.Contains(lastScript(), want) {
+	if want := "add element inet aspire_wg access { 10.88.0.3 . 10.88.0.2 . 43121 }"; !strings.Contains(lastScript(), want) {
 		t.Errorf("firewall lacks %q:\n%s", want, lastScript())
 	}
 }

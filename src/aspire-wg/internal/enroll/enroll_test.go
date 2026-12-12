@@ -175,7 +175,7 @@ func TestServerAnnouncesPortsAndRelayReloadsOnChangeOnly(t *testing.T) {
 	if w := announce(h, remote, `{"ports":[43121,5000]}`); w.Code != 200 {
 		t.Fatalf("got %d: %s", w.Code, w.Body)
 	}
-	if got := st.Peers()[0].Ports; len(got) != 2 || got[0] != 5000 || got[1] != 43121 {
+	if got := st.Members(home(st))[0].Ports; len(got) != 2 || got[0] != 5000 || got[1] != 43121 {
 		t.Fatalf("stored %v", got)
 	}
 	before := *calls
@@ -186,8 +186,8 @@ func TestServerAnnouncesPortsAndRelayReloadsOnChangeOnly(t *testing.T) {
 		t.Error("an unchanged announcement must not reload the relay")
 	}
 	announce(h, remote, `{"ports":[]}`)
-	if *calls != before+1 || len(st.Peers()[0].Ports) != 0 {
-		t.Errorf("clearing ports: calls=%d ports=%v", *calls, st.Peers()[0].Ports)
+	if *calls != before+1 || len(st.Members(home(st))[0].Ports) != 0 {
+		t.Errorf("clearing ports: calls=%d ports=%v", *calls, st.Members(home(st))[0].Ports)
 	}
 }
 
@@ -211,7 +211,7 @@ func TestAnnounceIsRefusedForConsumersStrangersAndGarbage(t *testing.T) {
 			t.Errorf("%s: got %d want %d", name, w.Code, c.want)
 		}
 	}
-	if *calls != 0 || len(st.Peers()[0].Ports)+len(st.Peers()[1].Ports) != 0 {
+	if *calls != 0 || len(st.Members(home(st))[0].Ports)+len(st.Members(home(st))[1].Ports) != 0 {
 		t.Errorf("a refused announcement changed state (calls=%d)", *calls)
 	}
 }
@@ -227,7 +227,7 @@ func TestAnnounceOnlyAcceptedOnTheRelaysVPNAddress(t *testing.T) {
 	if w := announce(h, remote, `{"ports":[80]}`, withLocal("198.51.100.1:51821")); w.Code != 403 {
 		t.Errorf("via the public address: got %d", w.Code)
 	}
-	if len(st.Peers()[0].Ports) != 0 {
+	if len(st.Members(home(st))[0].Ports) != 0 {
 		t.Error("announcement over the public interface was stored")
 	}
 	if w := announce(h, remote, `{"ports":[80]}`, withLocal("10.88.0.1:51821")); w.Code != 200 {

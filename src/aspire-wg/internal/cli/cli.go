@@ -27,10 +27,12 @@ import (
 )
 
 const (
-	iface       = "wg0"
+	iface       = wgconf.Interface
 	defaultNet  = "10.88.0.0/24"
 	defaultPort = 51820
-	enrolPort   = 51821
+	enrolPort   = wgconf.DefaultEnrolPort
+
+	reconcileEvery = 30 * time.Second
 )
 
 type Runner interface {
@@ -64,7 +66,7 @@ type Env struct {
 
 const usage = `usage: aspire-wg <command>
 
-  init intermediate --endpoint host:port [--subnet CIDR] [--ports 5000,17000|auto]
+  init intermediate --endpoint host:port [--subnet CIDR]
   invite --role server|consumer [--ttl 15m] [--url http://host:51821]
   serve [--listen :51821]            (relay: enrolment endpoint)
   join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
@@ -148,7 +150,8 @@ func cmdInit(env Env, args []string) error {
 	fs := newFlags("init")
 	endpoint := fs.String("endpoint", "", "relay host:port")
 	subnet := fs.String("subnet", defaultNet, "VPN subnet")
-	ports := fs.String("ports", "", "TCP ports consumers may reach (comma separated); empty = all; \"auto\" = only what servers announce")
+	// Kept so that existing instructions passing --ports auto still work.
+	ports := fs.String("ports", "", "only \"auto\": consumers reach the ports servers announce")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -164,16 +167,8 @@ func cmdInit(env Env, args []string) error {
 	if err != nil || !prefix.Addr().Is4() || prefix.Bits() > 29 {
 		return errors.New("init: --subnet must be an IPv4 CIDR no smaller than /29")
 	}
-	var portList []int
-	auto := *ports == "auto"
-	if *ports != "" && !auto {
-		for _, s := range strings.Split(*ports, ",") {
-			p, err := strconv.Atoi(strings.TrimSpace(s))
-			if err != nil || p < 1 || p > 65535 {
-				return fmt.Errorf("init: invalid port %q", s)
-			}
-			portList = append(portList, p)
-		}
+	if *ports != "" && *ports != "auto" {
+		return errors.New("init: fixed port lists are no longer supported; consumers reach only the ports each server's expose announces")
 	}
 	if err := os.MkdirAll(env.Dir, 0o700); err != nil {
 		return err
@@ -185,7 +180,7 @@ func cmdInit(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	n := wgconf.Network{Subnet: prefix.Masked(), Endpoint: *endpoint, ListenPort: listen, RelayKey: pub, Ports: portList, AutoPorts: auto}
+	n := wgconf.Network{Subnet: prefix.Masked(), Endpoint: *endpoint, ListenPort: listen, RelayKey: pub}
 	nb, _ := json.MarshalIndent(n, "", "  ")
 	for f, data := range map[string][]byte{
 		"private.key":   []byte(priv + "\n"),
@@ -260,31 +255,62 @@ func cmdInvite(env Env, args []string) error {
 	return nil
 }
 
-// Reload rewrites the relay's wg0.conf from state and applies it to the
-// running interface without dropping tunnels.
+// Reload brings the relay's firewall, wg0.conf and running interface up to date
+// with the state. It holds the state lock while doing so, so that the last
+// reload to finish has applied the newest state. If anything fails, all access
+// between peers is closed until a later reload succeeds.
 func Reload(env Env) error {
 	n, err := loadNetwork(env)
 	if err != nil {
-		return err
+		return errors.Join(err, env.closeAccess(n))
 	}
+	applied := false
 	s, err := openStore(env, n)
-	if err != nil {
-		return err
+	if err == nil {
+		err = s.WithMembers(func(members []relay.Member) error {
+			applied = true
+			if err := env.apply(n, members); err != nil {
+				return errors.Join(err, env.closeAccess(n))
+			}
+			return nil
+		})
 	}
-	priv, err := os.ReadFile(env.path("private.key"))
-	if err != nil {
-		return err
+	if err != nil && !applied { // the state could not be read
+		err = errors.Join(err, env.closeAccess(n))
 	}
-	conf := env.path(iface + ".conf")
-	if err := writeFile(conf, []byte(wgconf.RenderRelay(strings.TrimSpace(string(priv)), n, s.Peers()))); err != nil {
-		return err
-	}
-	if _, err := env.Runner.Run("", "bash", "-c", `wg syncconf "$1" <(wg-quick strip "$2")`, "_", iface, conf); err != nil {
-		return err
-	}
-	// PostUp does not re-run on syncconf, so re-apply the firewall for the new peer set.
-	_, err = env.Runner.Run(wgconf.FirewallScript(n, s.Peers()), "nft", "-f", "-")
 	return err
+}
+
+// apply makes the system match members. The firewall goes first: a peer must
+// never be connected under rules made for someone else.
+func (e Env) apply(n wgconf.Network, members []relay.Member) error {
+	priv, err := os.ReadFile(e.path("private.key"))
+	if err != nil {
+		return err
+	}
+	conf := e.path(iface + ".conf")
+	if err := writeFile(conf, []byte(wgconf.RenderRelay(strings.TrimSpace(string(priv)), n, members))); err != nil {
+		return err
+	}
+	if _, err := e.Runner.Run(wgconf.FirewallScript(n, members), "nft", "-f", "-"); err != nil {
+		return err
+	}
+	// syncconf adds and removes peers without dropping the other tunnels.
+	_, err = e.Runner.Run("", "bash", "-c", `wg syncconf "$1" <(wg-quick strip "$2")`, "_", iface, conf)
+	return err
+}
+
+// closeAccess withdraws every grant. It loads the whole table with none, which
+// also covers a missing table, and failing that empties the set of grants.
+func (e Env) closeAccess(n wgconf.Network) error {
+	_, err := e.Runner.Run(wgconf.FirewallScript(n, nil), "nft", "-f", "-")
+	if err == nil {
+		return nil
+	}
+	if _, ferr := e.Runner.Run("", "nft", "flush", "set", "inet", "aspire_wg", "access"); ferr != nil {
+		return fmt.Errorf("could not close access, check the firewall: %w", errors.Join(err, ferr))
+	}
+	return fmt.Errorf("closed access by emptying the grants: %w", err)
 }
 
 func ServeHandler(env Env) (http.Handler, error) {
@@ -305,17 +331,71 @@ func cmdServe(ctx context.Context, env Env, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// The firewall lets peers reach the relay on this port only, so record it
+	// for this and every later reload.
+	if err := env.recordEnrolPort(*listen); err != nil {
+		return err
+	}
 	h, err := ServeHandler(env)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{Addr: *listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	go func() { <-ctx.Done(); srv.Shutdown(context.Background()) }()
 	fmt.Fprintf(env.Out, "enrolment endpoint on %s (plain HTTP; tokens are single-use, pin the relay key with --relay-key)\n", *listen)
-	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	warning := env.reconcile("")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for env.Sleep(ctx, reconcileEvery) == nil {
+			warning = env.reconcile(warning)
+		}
+	}()
+	err = srv.ListenAndServe()
+	stop()
+	<-done
+	if !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil
+}
+
+// reconcile reapplies the state, repairing anything an earlier failure or
+// another program left behind. It reports a failure only when it differs from
+// the previous one, which it returns.
+func (e Env) reconcile(previous string) string {
+	err := Reload(e)
+	if err == nil {
+		return ""
+	}
+	if w := err.Error(); w != previous {
+		fmt.Fprintf(e.Out, "warning: could not apply the state; access is closed, will retry: %v\n", err)
+		return w
+	}
+	return previous
+}
+
+func (e Env) recordEnrolPort(listen string) error {
+	_, service, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("serve: --listen: %w", err)
+	}
+	port, err := net.LookupPort("tcp", service)
+	if err != nil {
+		return fmt.Errorf("serve: --listen: %w", err)
+	}
+	n, err := loadNetwork(e)
+	if err != nil || port == 0 || port == n.EnrolPort {
+		return err
+	}
+	n.EnrolPort = port
+	b, err := json.MarshalIndent(n, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFile(e.path("network.json"), b)
 }
 
 func cmdRevoke(env Env, args []string) error {

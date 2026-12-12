@@ -54,66 +54,118 @@ func TestRenderClient(t *testing.T) {
 	}
 }
 
-func TestRenderRelayPeersAreSingleHost(t *testing.T) {
-	peers := []Peer{
-		{Name: "dev", Role: RoleServer, PublicKey: "DEVPUB=", Address: netip.MustParseAddr("10.88.0.2")},
-		{Name: "biz", Role: RoleConsumer, PublicKey: "BIZPUB=", Address: netip.MustParseAddr("10.88.0.3")},
+// twoRelays is a developer's machine serving relays a and b, each with its own
+// consumer, plus a server in a that announced nothing.
+func twoRelays() []Member {
+	m := func(relay, name string, role Role, key string, n int, ports ...int) Member {
+		return Member{RelayID: relay, Peer: Peer{Name: name, Role: role, PublicKey: key, Address: addr(n), Ports: ports}}
 	}
-	out := RenderRelay("RELAYPRIV=", testNet, peers)
+	return []Member{
+		m("a", "laptop", RoleServer, "LAPTOP=", 2, 5000),
+		m("b", "laptop", RoleServer, "LAPTOP=", 2, 6000),
+		m("a", "anna", RoleConsumer, "ANNA=", 3),
+		m("b", "bo", RoleConsumer, "BO=", 4),
+		m("a", "quiet", RoleServer, "QUIET=", 5),
+	}
+}
+
+func TestRenderRelayHasEachDeviceOnceAsASingleHost(t *testing.T) {
+	out := RenderRelay("RELAYPRIV=", testNet, twoRelays())
 	for _, want := range []string{
 		"PrivateKey = RELAYPRIV=", "Address = 10.88.0.1/24", "ListenPort = 51820",
-		"PublicKey = DEVPUB=", "AllowedIPs = 10.88.0.2/32",
-		"PublicKey = BIZPUB=", "AllowedIPs = 10.88.0.3/32",
+		"PublicKey = LAPTOP=\nAllowedIPs = 10.88.0.2/32",
+		"PublicKey = ANNA=\nAllowedIPs = 10.88.0.3/32",
+		"PublicKey = BO=\nAllowedIPs = 10.88.0.4/32",
+		"PublicKey = QUIET=\nAllowedIPs = 10.88.0.5/32",
 		"net.ipv4.ip_forward=1",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	if strings.Count(out, "[Peer]") != 2 {
-		t.Errorf("want 2 peers:\n%s", out)
+	if strings.Count(out, "[Peer]") != 4 {
+		t.Errorf("want 4 peers, one per device:\n%s", out)
 	}
 }
 
-func TestRelayFirewallIsolatesConsumers(t *testing.T) {
-	peers := []Peer{
-		{Name: "dev", Role: RoleServer, PublicKey: "D=", Address: netip.MustParseAddr("10.88.0.2")},
-		{Name: "dev2", Role: RoleServer, PublicKey: "D2=", Address: netip.MustParseAddr("10.88.0.4")},
-		{Name: "biz", Role: RoleConsumer, PublicKey: "B=", Address: netip.MustParseAddr("10.88.0.3")},
+// The firewall must be in place before wg0 exists.
+func TestRenderRelayLoadsTheFirewallBeforeTheInterface(t *testing.T) {
+	out := RenderRelay("K=", testNet, twoRelays())
+	var preUp []string
+	for _, line := range strings.Split(out, "\n") {
+		if cmd, ok := strings.CutPrefix(line, "PreUp = nft '"); ok {
+			preUp = append(preUp, strings.TrimSuffix(cmd, "'"))
+		}
 	}
-	n := testNet
-	n.Ports = []int{5000, 17000}
-	out := RenderRelay("K=", n, peers)
-	for _, want := range []string{
-		"policy drop",
-		"ct state established,related accept",
-		"ip saddr { 10.88.0.3 } ip daddr { 10.88.0.2, 10.88.0.4 } tcp dport { 5000, 17000 } accept",
-		"PostDown = nft delete table inet aspire_wg",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in:\n%s", want, out)
+	if got, want := strings.Join(preUp, "\n")+"\n", FirewallScript(testNet, twoRelays()); got != want {
+		t.Errorf("PreUp commands:\n%s\nwant the reload script:\n%s", got, want)
+	}
+	if strings.Contains(out, "PostUp = nft") {
+		t.Errorf("firewall rules must not wait for PostUp:\n%s", out)
+	}
+	if !strings.Contains(out, "PostDown = nft delete table inet aspire_wg") {
+		t.Errorf("missing PostDown:\n%s", out)
+	}
+	// wg-quick drops everything after a '#'.
+	for _, line := range preUp {
+		if strings.ContainsAny(line, "#'") {
+			t.Errorf("command would be cut short: %s", line)
 		}
 	}
 }
 
-func TestRelayFirewallNoPortsMeansAllPorts(t *testing.T) {
-	peers := []Peer{
-		{Name: "dev", Role: RoleServer, PublicKey: "D=", Address: netip.MustParseAddr("10.88.0.2")},
-		{Name: "biz", Role: RoleConsumer, PublicKey: "B=", Address: netip.MustParseAddr("10.88.0.3")},
-	}
-	out := RenderRelay("K=", testNet, peers)
-	if strings.Contains(out, "dport") {
-		t.Errorf("no ports configured, rule must not filter on dport:\n%s", out)
-	}
-	if !strings.Contains(out, "ip saddr { 10.88.0.3 } ip daddr { 10.88.0.2 } accept") {
-		t.Errorf("missing consumer->server rule:\n%s", out)
+func TestFirewallScript(t *testing.T) {
+	want := `table inet aspire_wg { set access { type ipv4_addr . ipv4_addr . inet_service; }; chain forward { type filter hook forward priority 0; policy accept; }; chain peers { }; chain input { type filter hook input priority 0; policy accept; }; }
+flush chain inet aspire_wg forward
+flush chain inet aspire_wg peers
+flush chain inet aspire_wg input
+flush set inet aspire_wg access
+add rule inet aspire_wg forward iifname "wg0" oifname "wg0" jump peers
+add rule inet aspire_wg forward iifname "wg0" drop
+add rule inet aspire_wg forward oifname "wg0" drop
+add rule inet aspire_wg peers ip saddr . ip daddr . tcp dport @access accept
+add rule inet aspire_wg peers ip daddr . ip saddr . tcp sport @access ct state established accept
+add rule inet aspire_wg peers drop
+add rule inet aspire_wg input iifname "wg0" ct state established,related accept
+add rule inet aspire_wg input iifname "wg0" tcp dport 51821 accept
+add rule inet aspire_wg input iifname "wg0" icmp type echo-request accept
+add rule inet aspire_wg input iifname "wg0" drop
+add element inet aspire_wg access { 10.88.0.3 . 10.88.0.2 . 5000, 10.88.0.4 . 10.88.0.2 . 6000 }
+`
+	if got := FirewallScript(testNet, twoRelays()); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
 
-func TestRelayWithoutBothRolesHasNoAcceptRule(t *testing.T) {
-	out := RenderRelay("K=", testNet, []Peer{{Name: "dev", Role: RoleServer, PublicKey: "D=", Address: netip.MustParseAddr("10.88.0.2")}})
-	if strings.Contains(out, "ip saddr") {
-		t.Errorf("no consumers: no forwarding rule expected:\n%s", out)
+func TestFirewallScriptWithoutGrantsAddsNoElements(t *testing.T) {
+	s := FirewallScript(testNet, nil)
+	if strings.Contains(s, "add element") || !strings.Contains(s, "flush set inet aspire_wg access") || !strings.Contains(s, "peers drop") {
+		t.Errorf("want everything closed:\n%s", s)
+	}
+}
+
+func TestFirewallScriptOpensTheEnrolmentPortTheRelayUses(t *testing.T) {
+	n := testNet
+	n.EnrolPort = 8443
+	s := FirewallScript(n, nil)
+	if !strings.Contains(s, "tcp dport 8443 accept") || strings.Contains(s, "51821") {
+		t.Errorf("got:\n%s", s)
+	}
+}
+
+// One command-line argument is limited in size, so elements are added in batches.
+func TestFirewallScriptSplitsManyGrants(t *testing.T) {
+	members := []Member{member("a", RoleConsumer, 3)}
+	var ports []int
+	for p := range 1201 {
+		ports = append(ports, 1000+p)
+	}
+	s := FirewallScript(testNet, append(members, member("a", RoleServer, 2, ports...)))
+	if n := strings.Count(s, "add element"); n != 3 {
+		t.Errorf("%d add element commands, want 3", n)
+	}
+	if n := strings.Count(s, " . 10.88.0.2 . "); n != 1201 {
+		t.Errorf("%d elements, want 1201", n)
 	}
 }
 
@@ -141,90 +193,5 @@ func TestParseAddressIgnoresPeerSections(t *testing.T) {
 	conf := "[Interface]\nPrivateKey = x\n\n[Peer]\nAddress = 10.9.9.9/24\n"
 	if _, err := ParseAddress(conf); err == nil {
 		t.Fatal("an Address outside [Interface] must not count")
-	}
-}
-
-func TestFirewallScriptDefaultDropWithoutBothRoles(t *testing.T) {
-	peers := []Peer{{Name: "c", Role: RoleConsumer, Address: netip.MustParseAddr("10.88.0.2")}}
-	s := FirewallScript(testNet, peers)
-	if !strings.Contains(s, "policy drop") || !strings.Contains(s, "established,related accept") {
-		t.Fatalf("missing default drop / replies:\n%s", s)
-	}
-	if strings.Contains(s, "ip saddr") {
-		t.Fatalf("no server enrolled, so no access rule expected:\n%s", s)
-	}
-}
-
-func TestFirewallScriptRestrictsPorts(t *testing.T) {
-	n := testNet
-	n.Ports = []int{5000, 17000}
-	peers := []Peer{
-		{Name: "s", Role: RoleServer, Address: netip.MustParseAddr("10.88.0.2")},
-		{Name: "c", Role: RoleConsumer, Address: netip.MustParseAddr("10.88.0.3")},
-	}
-	s := FirewallScript(n, peers)
-	if !strings.Contains(s, "ip saddr { 10.88.0.3 } ip daddr { 10.88.0.2 } tcp dport { 5000, 17000 } accept") {
-		t.Fatalf("rule missing:\n%s", s)
-	}
-}
-
-func autoNet() Network {
-	n := testNet
-	n.AutoPorts = true
-	return n
-}
-
-func TestAutoPortsOpensOnlyWhatEachServerAnnounced(t *testing.T) {
-	peers := []Peer{
-		{Name: "s1", Role: RoleServer, Address: netip.MustParseAddr("10.88.0.2"), Ports: []int{43121, 5000}},
-		{Name: "s2", Role: RoleServer, Address: netip.MustParseAddr("10.88.0.3"), Ports: []int{6000}},
-		{Name: "quiet", Role: RoleServer, Address: netip.MustParseAddr("10.88.0.4")},
-		{Name: "c", Role: RoleConsumer, Address: netip.MustParseAddr("10.88.0.5")},
-	}
-	s := FirewallScript(autoNet(), peers)
-	for _, want := range []string{
-		"ip saddr { 10.88.0.5 } ip daddr 10.88.0.2 tcp dport { 5000, 43121 } accept",
-		"ip saddr { 10.88.0.5 } ip daddr 10.88.0.3 tcp dport { 6000 } accept",
-	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("missing %q in:\n%s", want, s)
-		}
-	}
-	if strings.Contains(s, "10.88.0.4") {
-		t.Errorf("a server that announced nothing must not be reachable:\n%s", s)
-	}
-}
-
-func TestAutoPortsWithoutAnnouncementsOpensNothing(t *testing.T) {
-	peers := []Peer{
-		{Name: "s", Role: RoleServer, Address: netip.MustParseAddr("10.88.0.2")},
-		{Name: "c", Role: RoleConsumer, Address: netip.MustParseAddr("10.88.0.3")},
-	}
-	if s := FirewallScript(autoNet(), peers); strings.Contains(s, "ip saddr") {
-		t.Errorf("default-deny expected until a server announces ports:\n%s", s)
-	}
-	if out := RenderRelay("K=", autoNet(), peers); strings.Contains(out, "ip saddr") {
-		t.Errorf("PostUp rules must be default-deny too:\n%s", out)
-	}
-}
-
-func TestAnnouncedPortsAreIgnoredOutsideAutoMode(t *testing.T) {
-	peers := []Peer{
-		{Name: "s", Role: RoleServer, Address: netip.MustParseAddr("10.88.0.2"), Ports: []int{43121}},
-		{Name: "c", Role: RoleConsumer, Address: netip.MustParseAddr("10.88.0.3")},
-	}
-	if s := FirewallScript(testNet, peers); strings.Contains(s, "43121") || strings.Contains(s, "dport") {
-		t.Errorf("announced ports must not matter when the relay is not in auto mode:\n%s", s)
-	}
-}
-
-func TestParsePrefixReadsInterfaceAddressWithMask(t *testing.T) {
-	conf := RenderClient("K=", netip.MustParseAddr("10.88.0.2"), testNet)
-	p, err := ParsePrefix(conf)
-	if err != nil || p != netip.MustParsePrefix("10.88.0.2/24") {
-		t.Fatalf("got %v, %v", p, err)
-	}
-	if _, err := ParsePrefix("[Interface]\nPrivateKey = x\n"); err == nil {
-		t.Error("missing Address must fail")
 	}
 }

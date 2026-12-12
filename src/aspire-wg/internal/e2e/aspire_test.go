@@ -1,9 +1,9 @@
 // End-to-end test with a real Aspire AppHost. On the server container it
 // installs the Aspire CLI from https://aspire.dev, generates a web site from
 // one of the CLI's templates, and runs it. Aspire picks its endpoint ports at
-// random on every run, so the relay cannot know them in advance: the relay
-// runs with `--ports auto` and the server's `expose` must announce the ports
-// it actually forwards. The consumer must then reach every one of them.
+// random on every run, so the relay cannot know them in advance: the server's
+// `expose` must announce the ports it actually forwards. The consumer must then
+// reach every one of them.
 //
 //	consumer ── awgB ── relay ── awgA ── server ── awgN ══ host NAT ══ internet
 //
@@ -167,7 +167,7 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 	}
 
 	// 3. The VPN. The relay only opens what servers announce.
-	initOut := sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP+" --ports auto")
+	initOut := sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP)
 	m := regexp.MustCompile(`public key (\S+)`).FindStringSubmatch(initOut)
 	if m == nil {
 		t.Fatalf("no relay key in %q", initOut)
@@ -239,12 +239,12 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 			}
 			return nil
 		})
-		rules, err := lab.Exec("relay", "nft", "list", "chain", "inet", "aspire_wg", "forward")
+		rules, err := lab.Exec("relay", "nft", "list", "set", "inet", "aspire_wg", "access")
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, p := range want {
-			if !regexp.MustCompile(fmt.Sprintf(`tcp dport \{[^}]*\b%d\b[^}]*\}`, p)).MatchString(rules) {
+			if !regexp.MustCompile(fmt.Sprintf(`\. %d\b`, p)).MatchString(rules) {
 				t.Errorf("port %d is not open in the relay's firewall:\n%s", p, rules)
 			}
 		}
