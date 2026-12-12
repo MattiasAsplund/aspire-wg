@@ -59,7 +59,11 @@ func cmdRelay(env Env, args []string) error {
 		return nil
 	case args[0] == "list" && len(args) == 1:
 		for _, r := range s.Relays() {
-			fmt.Fprintf(env.Out, "%s  %s\n%s", r.ID, r.Label, describeMembers(s.Members(r.ID)))
+			mark := ""
+			if r.Managed {
+				mark = "  (agent)"
+			}
+			fmt.Fprintf(env.Out, "%s  %s%s\n%s", r.ID, r.Label, mark, describeMembers(s.Members(r.ID)))
 		}
 		return nil
 	case args[0] == "delete" && len(args) == 2:

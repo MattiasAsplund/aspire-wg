@@ -25,10 +25,11 @@ type call struct {
 }
 
 type fakeRunner struct {
-	calls []call
-	n     byte
-	fail  map[string]error
-	hook  func(call) error // optional, runs before the fake's own behaviour
+	sessions string // what `nft -j list set` answers
+	calls    []call
+	n        byte
+	fail     map[string]error
+	hook     func(call) error // optional, runs before the fake's own behaviour
 }
 
 func (f *fakeRunner) Run(stdin, name string, args ...string) (string, error) {
@@ -48,6 +49,8 @@ func (f *fakeRunner) Run(stdin, name string, args ...string) (string, error) {
 	case name == "wg" && args[0] == "pubkey":
 		h := sha256.Sum256([]byte(strings.TrimSpace(stdin)))
 		return base64.StdEncoding.EncodeToString(h[:]) + "\n", nil
+	case name == "nft" && args[0] == "-j":
+		return f.sessions, nil
 	case name == "wg" && args[0] == "show":
 		return "dump", nil
 	}

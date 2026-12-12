@@ -198,11 +198,3 @@ func ParseRelayKey(conf string) (string, error) {
 	}
 	return "", errors.New("wgconf: no PublicKey in [Peer]")
 }
-
-// SessionScript returns an `nft -f` script that gives the consumer a full
-// session, whether or not it has one. Deleting needs the element to exist, so it
-// is added first; re-adding restarts the clock on every version of nft.
-func SessionScript(consumer netip.Addr) string {
-	element := " element inet aspire_wg session { " + consumer.String() + " }\n"
-	return "add" + element + "delete" + element + "add" + element
-}

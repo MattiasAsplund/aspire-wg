@@ -43,6 +43,9 @@ type invite struct {
 type device struct {
 	PublicKey string     `json:"public_key"`
 	Address   netip.Addr `json:"address"`
+	// Managed marks a device the managed operations enrolled. Only those can
+	// they add to a relay.
+	Managed bool `json:"managed,omitempty"`
 }
 
 // membership gives a device a role in one relay. Names are unique per relay.
