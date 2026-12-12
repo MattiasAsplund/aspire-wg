@@ -1,6 +1,9 @@
 package relay
 
-import "os"
+import (
+	"os"
+	"regexp"
+)
 
 func readFile(p string) (string, error) { b, err := os.ReadFile(p); return string(b), err }
 
@@ -14,3 +17,5 @@ func (c *counterReader) Read(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
+func matches(re, s string) bool { return regexp.MustCompile(re).MatchString(s) }

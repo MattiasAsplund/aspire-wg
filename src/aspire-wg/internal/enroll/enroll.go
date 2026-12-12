@@ -110,7 +110,7 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 			http.Error(w, "malformed request", http.StatusBadRequest)
 			return
 		}
-		changed, err := s.SetPorts(ap.Addr().Unmap(), req.Ports)
+		changed, err := s.SetPorts(ap.Addr().Unmap(), "", req.Ports)
 		switch {
 		case errors.Is(err, relay.ErrNotFound):
 			http.Error(w, "not a registered server", http.StatusForbidden)

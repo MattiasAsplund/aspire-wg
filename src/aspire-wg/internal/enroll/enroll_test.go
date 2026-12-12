@@ -50,7 +50,7 @@ func setup(t *testing.T) (*httptest.Server, *relay.Store, *int) {
 
 func TestJoinSuccess(t *testing.T) {
 	srv, st, calls := setup(t)
-	tok, _ := st.Invite(wgconf.RoleServer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	resp, err := Join(context.Background(), srv.URL, JoinRequest{Token: tok, Name: "dev", PublicKey: key(1)})
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +77,7 @@ func post(t *testing.T, url, body string) *http.Response {
 
 func TestStatusCodes(t *testing.T) {
 	srv, st, calls := setup(t)
-	tok, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	good := `{"token":"` + tok + `","name":"biz","public_key":"` + key(2) + `"}`
 
 	cases := []struct {
@@ -105,8 +105,8 @@ func TestStatusCodes(t *testing.T) {
 
 func TestDuplicateNameIs409(t *testing.T) {
 	srv, st, _ := setup(t)
-	t1, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
-	t2, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	t1, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
+	t2, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	post(t, srv.URL, `{"token":"`+t1+`","name":"a","public_key":"`+key(1)+`"}`)
 	if got := post(t, srv.URL, `{"token":"`+t2+`","name":"a","public_key":"`+key(2)+`"}`).StatusCode; got != 409 {
 		t.Fatalf("got %d", got)
@@ -130,7 +130,7 @@ func TestOnChangeFailureIs500ButPeerIsRegistered(t *testing.T) {
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
 	srv := httptest.NewServer(Handler(st, net1, func() error { return errors.New("wg down") }))
 	defer srv.Close()
-	tok, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	if got := post(t, srv.URL, `{"token":"`+tok+`","name":"a","public_key":"`+key(1)+`"}`).StatusCode; got != 500 {
 		t.Fatalf("got %d", got)
 	}
@@ -162,11 +162,11 @@ func autoSetup(t *testing.T) (http.Handler, *relay.Store, *int, wgconf.Peer, wgc
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
 	calls := 0
 	h := Handler(st, net1, func() error { calls++; return nil })
-	t1, _ := st.Invite(wgconf.RoleServer, time.Hour)
+	t1, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	srv, _ := st.Redeem(t1, "dev", key(1))
-	t2, _ := st.Invite(wgconf.RoleConsumer, time.Hour)
+	t2, _ := st.Invite(home(st), wgconf.RoleConsumer, time.Hour)
 	con, _ := st.Redeem(t2, "biz", key(2))
-	return h, st, &calls, srv, con
+	return h, st, &calls, srv.Peer, con.Peer
 }
 
 func TestServerAnnouncesPortsAndRelayReloadsOnChangeOnly(t *testing.T) {
@@ -238,7 +238,7 @@ func TestAnnounceOnlyAcceptedOnTheRelaysVPNAddress(t *testing.T) {
 func TestAnnounceReloadFailureIs500(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	st, _ := relay.New(filepath.Join(t.TempDir(), "s.json"), net1.Subnet, func() time.Time { return now }, &counter{})
-	tok, _ := st.Invite(wgconf.RoleServer, time.Hour)
+	tok, _ := st.Invite(home(st), wgconf.RoleServer, time.Hour)
 	srv, _ := st.Redeem(tok, "dev", key(1))
 	h := Handler(st, net1, func() error { return errors.New("nft failed") })
 	if w := announce(h, srv.Address.String()+":1", `{"ports":[80]}`); w.Code != 500 {
@@ -274,4 +274,13 @@ func TestAnnouncePortsClientSendsPortsAndSurfacesRefusal(t *testing.T) {
 func netTCP(s string) net.Addr {
 	a, _ := net.ResolveTCPAddr("tcp", s)
 	return a
+}
+
+// home is the relay the store uses when a command does not name one.
+func home(s *relay.Store) string {
+	id, err := s.DefaultRelay()
+	if err != nil {
+		panic(err)
+	}
+	return id
 }

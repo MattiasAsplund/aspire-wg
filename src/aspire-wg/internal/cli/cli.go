@@ -190,12 +190,22 @@ func cmdInit(env Env, args []string) error {
 	for f, data := range map[string][]byte{
 		"private.key":   []byte(priv + "\n"),
 		"network.json":  nb,
-		"state.json":    []byte(`{"peers":[],"invites":[]}`),
 		iface + ".conf": []byte(wgconf.RenderRelay(priv, n, nil)),
 	} {
 		if err := writeFile(env.path(f), data); err != nil {
 			return err
 		}
+	}
+	// A leftover state file belongs to an earlier relay key: start empty.
+	if err := os.Remove(env.path("state.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	s, err := openStore(env, n)
+	if err != nil {
+		return err
+	}
+	if _, err := s.DefaultRelay(); err != nil { // writes state.json
+		return err
 	}
 	fmt.Fprintf(env.Out, "relay initialised; public key %s\nstart it with: aspire-wg up\n", pub)
 	return nil
@@ -233,7 +243,11 @@ func cmdInvite(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	tok, err := s.Invite(wgconf.Role(*role), *ttl)
+	relayID, err := s.DefaultRelay()
+	if err != nil {
+		return err
+	}
+	tok, err := s.Invite(relayID, wgconf.Role(*role), *ttl)
 	if err != nil {
 		return err
 	}
@@ -316,7 +330,11 @@ func cmdRevoke(env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.Revoke(args[0]); err != nil {
+	relayID, err := s.DefaultRelay()
+	if err != nil {
+		return err
+	}
+	if err := s.Revoke(relayID, args[0]); err != nil {
 		return err
 	}
 	return Reload(env)

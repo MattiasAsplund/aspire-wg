@@ -493,7 +493,10 @@ State lives in `/etc/aspire-wg` on the relay, and in the directory named by `ASP
 | `wg0.conf` | all | Generated WireGuard configuration. Rewritten by the relay when peers change. |
 | `vpn-address` | server | This machine's VPN address and mask. Not secret. |
 | `network.json` | relay | Subnet, endpoint, listen port, relay public key, allowed ports. |
-| `state.json` | relay | Peers and hashed invites (file-locked). |
+| `state.json` | relay | Devices, relays, memberships and hashed invites (file-locked). |
+| `state.json.v1` | relay | Copy of the old `state.json`, written when upgrading. |
+
+**Upgrading a relay:** stop `serve`, replace the binary and start `serve` again. The first command converts `state.json`. An older `serve` that is left running can no longer read it. To go back, stop `serve`, restore the old binary and copy `state.json.v1` over `state.json`; anything changed since the upgrade is lost.
 
 All files are written with mode `0600`, except `vpn-address` (`0644`).
 
