@@ -66,6 +66,9 @@ type Env struct {
 	// AddMembership asks the relay (over the VPN) to add this machine to
 	// another relay. nil means enroll.AddMembership.
 	AddMembership func(ctx context.Context, relayURL string, req enroll.MembershipRequest) (enroll.MembershipResponse, error)
+
+	// OpenBrowser is given the sign-in page, which is also printed. nil: only printed.
+	OpenBrowser func(page string)
 }
 
 const usage = `usage: aspire-wg <command>
@@ -77,6 +80,9 @@ const usage = `usage: aspire-wg <command>
   agent --allow-user NAME|UID [--socket PATH]
                                      (relay: let one local user manage relays of its own)
   join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
+  join LINK-OR-CODE --relay-api URL [--name NAME]
+  join --relay-api URL --relay ID --mode server|consumer [--name NAME]
+  login --relay-api URL
                                      (on an enrolled machine, adds the invite's relay; tunnel up)
   expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR]
                                      (server: publish the running AppHost's endpoints on the VPN address)
@@ -105,7 +111,12 @@ func Run(ctx context.Context, env Env, args []string) error {
 	case "agent":
 		return cmdAgent(ctx, env, args[1:])
 	case "join":
+		if usesRelayAPI(args[1:]) {
+			return joinAPI(ctx, env, args[1:])
+		}
 		return cmdJoin(ctx, env, args[1:])
+	case "login":
+		return cmdLogin(ctx, env, args[1:])
 	case "revoke":
 		return cmdRevoke(env, args[1:])
 	case "activate":

@@ -38,6 +38,9 @@ aspire-wg relay create <label> | list | delete <id>
 aspire-wg invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http://host:51821]
 aspire-wg serve [--listen :51821]
 aspire-wg agent --allow-user NAME|UID [--socket PATH]
+aspire-wg login --relay-api URL
+aspire-wg join LINK-OR-CODE --relay-api URL [--name NAME]
+aspire-wg join --relay-api URL --relay ID --mode server|consumer [--name NAME]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
 aspire-wg expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
 aspire-wg revoke [--relay-id ID] <name>
@@ -54,11 +57,12 @@ State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `privat
 - `internal/wgconf`: pure generation of WireGuard configs, address allocation and the `nft` rules.
 - `internal/relay`: persistent store of devices, relays, memberships and invites (file-locked JSON).
 - `internal/enroll`: the join protocol, HTTP handler and client.
+- `internal/relayapi`: client of the FolkID Relay API (which lives in `asplund-software`): FolkID sign-in (PKCE, loopback redirect) and enrolment. It talks HTTPS only, or HTTP to this machine. A join link carries its code after `#`; this is an accepted exception to keeping secrets out of URLs, as the fragment is not sent to a server.
 - `internal/agent`: the HTTP API on a unix socket through which another local service manages relays; peer-credential check (Linux). It uses only the store's managed operations (`relay/managed.go`), so it cannot touch relays made on the command line.
 - `internal/discover`: parses `aspire describe` JSON into exposable endpoints (fixture in `testdata/`).
 - `internal/forward`: the loopback-to-VPN-address TCP forwarder.
 
-Each package has `_test.go` files (`internal/e2e` holds the opt-in LXC lab tests; `TestTwoRelaysStayIsolatedOnOneInterface` sends real traffic between two relays, and is the one to run after changing the firewall; `TestAspireTemplatePortsReachConsumerThroughRelay` installs the Aspire CLI from aspire.dev on the server, generates a template site, runs it and checks the ports reach the consumer, see its header for how to run it); run all tests with `go test ./...` from `src/aspire-wg/`. Security properties (default-deny firewall, no wildcard binds, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
+Each package has `_test.go` files (`internal/e2e` holds the opt-in LXC lab tests; `TestTwoRelaysStayIsolatedOnOneInterface` sends real traffic between two relays, and is the one to run after changing the firewall; `TestAspireTemplatePortsReachConsumerThroughRelay` installs the Aspire CLI from aspire.dev on the server, generates a template site, runs it and checks the ports reach the consumer, see its header for how to run it); `TestRelayAPITakesAConsumerFromLinkToOpenPort` runs the real relay API, built from `asplund-software`, with only Keycloak stood in for (`internal/e2e/front`), see its header; run all tests with `go test ./...` from `src/aspire-wg/`. Security properties (default-deny firewall, no wildcard binds, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
 
 ---
 
