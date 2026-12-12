@@ -188,6 +188,12 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 		t.Errorf("join:\n%s", out)
 	}
 
+	// What the API lists is what the developer's machine announced.
+	listed := fmt.Sprintf(`{"endpoints":[{"name":"devbox","address":%q,"ports":[5000]}]}`, server)
+	if got := strings.TrimSpace(call("GET", "/v1/relays/"+relayID+"/endpoints", "")); got != listed {
+		t.Errorf("endpoints: %s, want %s", got, listed)
+	}
+
 	// The hour ends, and a new sign-in starts it again.
 	address := strings.Split(l.sh("consumer", "awk '/^Address/ {print $3}' /etc/aspire-wg/wg0.conf"), "/")[0]
 	l.sh("relay", "nft delete element inet aspire_wg session { "+address+" }")
