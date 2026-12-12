@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -75,7 +76,8 @@ func TestMigrationKeepsAPrivateBackupAndRunsOnce(t *testing.T) {
 	if err != nil || backup != old {
 		t.Fatalf("backup: %v\n%s", err, backup)
 	}
-	if fi, _ := os.Stat(path + ".v1"); fi.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits: it reports 0666 for any writable file.
+	if fi, _ := os.Stat(path + ".v1"); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Errorf("backup mode %v", fi.Mode().Perm())
 	}
 	id := home(t, s)

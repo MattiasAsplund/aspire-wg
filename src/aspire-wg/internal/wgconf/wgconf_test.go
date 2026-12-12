@@ -231,3 +231,14 @@ add element inet aspire_wg session { 10.88.0.3 }
 		t.Errorf("got:\n%s", got)
 	}
 }
+
+func TestParsePrefixReadsInterfaceAddressWithMask(t *testing.T) {
+	conf := RenderClient("K=", netip.MustParseAddr("10.88.0.2"), testNet)
+	p, err := ParsePrefix(conf)
+	if err != nil || p != netip.MustParsePrefix("10.88.0.2/24") {
+		t.Fatalf("got %v, %v", p, err)
+	}
+	if _, err := ParsePrefix("[Interface]\nPrivateKey = x\n"); err == nil {
+		t.Error("missing Address must fail")
+	}
+}
