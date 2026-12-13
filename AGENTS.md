@@ -49,7 +49,7 @@ aspire-wg activate [--relay-id ID] <name>
 aspire-wg up | down | status
 ```
 
-State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `private.key`, `wg0.conf`, and on the relay `network.json` and `state.json`. Files are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. `invite` and `revoke` need `--relay-id` once there are several relays, and never pick one. `up`, `down` and `status` wrap `wg-quick` and `wg show`. The tool needs `wg`, `wg-quick` and, on the relay, `nft`; `expose` needs the `aspire` CLI.
+State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `private.key`, `wg0.conf`, and on the relay `network.json` and `state.json`. Files are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. `invite` and `revoke` need `--relay-id` once there are several relays, and never pick one. `up`, `down` and `status` wrap `wg-quick` and `wg show`. On Ubuntu, whose AppArmor profile confines `wg-quick`, it is given a root-owned copy of the config in `/etc/wireguard`, written through `sudo` when not root (`cli/wireguard.go`). The tool needs `wg`, `wg-quick` and, on the relay, `nft`; `expose` needs the `aspire` CLI.
 
 ## Code layout (`src/aspire-wg/`)
 

@@ -33,7 +33,11 @@ func cmdReset(env Env, args []string) error {
 
 	// Once wg0.conf is gone `down` cannot work, so take the tunnel down first.
 	conf := env.path(iface + ".conf")
-	if exists(conf) {
+	if env.WireGuardDir != "" {
+		if err := env.removeInstalled(); err != nil {
+			return err
+		}
+	} else if exists(conf) {
 		if err := env.takeDown(conf); err != nil {
 			return err
 		}
@@ -70,12 +74,9 @@ func (e Env) takeDown(conf string) error {
 	// interfaces at all. Ask wg-quick, which looks it up as root.
 	mac := e.GOOS == "darwin"
 	if !mac {
-		up, err := e.Runner.Run("", "wg", "show", "interfaces")
-		if err != nil {
-			return fmt.Errorf("--reset: cannot tell whether the tunnel is up: %w", err)
-		}
-		if !slices.Contains(strings.Fields(up), iface) {
-			return nil
+		up, err := e.interfaceUp()
+		if err != nil || !up {
+			return err
 		}
 	}
 	_, err := e.Runner.Run("", "wg-quick", "down", conf)
@@ -86,4 +87,13 @@ func (e Env) takeDown(conf string) error {
 		return fmt.Errorf("--reset: could not take the tunnel down: %w", err)
 	}
 	return nil
+}
+
+// interfaceUp asks which interfaces are up, which on Linux needs no root.
+func (e Env) interfaceUp() (bool, error) {
+	up, err := e.Runner.Run("", "wg", "show", "interfaces")
+	if err != nil {
+		return false, fmt.Errorf("--reset: cannot tell whether the tunnel is up: %w", err)
+	}
+	return slices.Contains(strings.Fields(up), iface), nil
 }

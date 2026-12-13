@@ -52,6 +52,12 @@ type Env struct {
 	Aspire string
 	// GOOS is the operating system, as in runtime.GOOS.
 	GOOS string
+	// WireGuardDir is where wg-quick has to find its configuration, if it may
+	// not read it from Dir (see WireGuardDir). Empty: it is used from Dir.
+	WireGuardDir string
+	// Sudo says that we are not root, so what needs root in WireGuardDir is run
+	// with sudo.
+	Sudo bool
 	Out  io.Writer
 	Now  func() time.Time
 	Rand io.Reader
@@ -127,11 +133,7 @@ func Run(ctx context.Context, env Env, args []string) error {
 	case "expose":
 		return cmdExpose(ctx, env, args[1:])
 	case "up", "down":
-		if _, err := os.Stat(env.path(iface + ".conf")); err != nil {
-			return fmt.Errorf("no configuration in %s (run init or join first)", env.Dir)
-		}
-		_, err := env.Runner.Run("", "wg-quick", args[0], env.path(iface+".conf"))
-		return env.explainTunnel(args[0], err)
+		return env.tunnel(args[0])
 	case "status":
 		out, err := env.Runner.Run("", "wg", "show", iface, "dump")
 		if err != nil {
@@ -323,6 +325,9 @@ func (e Env) apply(n wgconf.Network, members []relay.Member) error {
 		return err
 	}
 	if _, err := e.Runner.Run(wgconf.FirewallScript(n, members), "nft", "-f", "-"); err != nil {
+		return err
+	}
+	if conf, _, err = e.tunnelConf(); err != nil {
 		return err
 	}
 	// syncconf adds and removes peers without dropping the other tunnels.

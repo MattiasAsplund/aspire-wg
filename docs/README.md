@@ -131,40 +131,24 @@ Every `aspire-wg` command must see the same value, including `expose` in another
 | Command | How to run it |
 |---|---|
 | `join`, `expose` | no root |
-| `up`, `down`, `--reset` | no `sudo` in front; `wg-quick` calls `sudo` itself and asks for your password |
+| `up`, `down`, `--reset` | no `sudo` in front; `sudo` is run for you and asks for your password |
 | status of the tunnel | `sudo wg show` |
 
 Creating the interface still needs root, so `up` and `down` need a user who may use `sudo`, in a terminal where it can ask for the password. `aspire-wg status` reads the interface without raising its privileges, so it fails with `Operation not permitted` and tells you to run `sudo wg show`.
 
-> **Warning:** `wg-quick` runs the `PreUp`, `PostUp` and `PostDown` commands in `wg0.conf` as root. With the file in your own directory, any program running as you can change it and get root the next time you run `aspire-wg up` or `down`. If that matters on a machine, leave `ASPIRE_WG_DIR` unset and use `sudo` as on the relay. Do not give your user ownership of `/etc/aspire-wg`.
+> **Warning:** `wg-quick` runs the `PreUp`, `PostUp` and `PostDown` commands in `wg0.conf` as root. With the file in your own directory, any program running as you can change it and get root the next time you run `aspire-wg up` or `down`. On Ubuntu, `up` refuses to install such a file without root if it has any of these lines. If that matters on another system, leave `ASPIRE_WG_DIR` unset and use `sudo` as on the relay. Do not give your user ownership of `/etc/aspire-wg`.
 
-### Ubuntu: bring the tunnel up with `wg-quick`
+### Ubuntu
 
-Ubuntu confines `wg-quick` with an AppArmor profile, `/etc/apparmor.d/wg-quick` (seen on 26.10). It does not let `wg-quick` run `sudo` or use a config outside `/etc/wireguard/`, so `aspire-wg up` and `down` fail on a server or consumer:
+Use the same commands as on other Linux systems.
 
-```
-/usr/bin/wg-quick: line 86: /usr/bin/sudo: Permission denied
-```
+Ubuntu confines `wg-quick` with an AppArmor profile (`/etc/apparmor.d/wg-quick`, seen on 26.10), so that it only reads configs from `/etc/wireguard/`. On Ubuntu and systems based on it, `aspire-wg` therefore:
 
-When this happens, `up`, `down` and `--reset` print the commands to run instead. `sudo aspire-wg up` does not help. `join` and `expose` still work as described, without `sudo`. For the tunnel, copy the config to `/etc/wireguard/` and use `wg-quick` directly:
+- writes a root-owned copy of the config to `/etc/wireguard/wg0.conf` (mode `0600`) on every `up`, and runs `wg-quick` on that copy. It runs `sudo` itself where needed.
+- keeps the copy up to date on a relay when peers change, and enables IP forwarding itself on `up`.
+- removes the copy on `--reset`.
 
-```bash
-sudo ls /etc/wireguard      # check that wg0.conf is not already there
-sudo install -m 600 "$ASPIRE_WG_DIR/wg0.conf" /etc/wireguard/wg0.conf
-sudo wg-quick up wg0
-sudo wg show
-```
-
-| Task | Ubuntu command |
-|---|---|
-| Bring the tunnel up | `sudo wg-quick up wg0` |
-| Take the tunnel down | `sudo wg-quick down wg0` |
-| Join again | take the tunnel down, `aspire-wg --reset`, `join`, then copy the new config |
-| Remove the configuration | take the tunnel down, `aspire-wg --reset`, then `sudo rm /etc/wireguard/wg0.conf` |
-
-Take the tunnel down before `--reset`: `--reset` cannot do it here, and it deletes nothing if that fails. It also does not delete the copy in `/etc/wireguard/`.
-
-The copy is owned by root, so programs running as you cannot change what `wg-quick` runs. Check the file before copying it again; it should contain no `PreUp`, `PostUp` or `PostDown` lines.
+A `/etc/wireguard/wg0.conf` that belongs to another tunnel is never overwritten, taken down or removed.
 
 ### macOS: install a newer bash
 
@@ -437,8 +421,6 @@ aspire-wg up      # wg-quick asks for your sudo password
 sudo wg show
 ```
 
-On Ubuntu, [use `wg-quick` instead](#ubuntu-bring-the-tunnel-up-with-wg-quick).
-
 Expect a recent handshake with the relay. The tunnel persists until `aspire-wg down`.
 
 ## 3. Start the AppHost
@@ -505,8 +487,6 @@ aspire-wg up      # wg-quick asks for your sudo password
 sudo wg show
 ```
 
-On Ubuntu, replace `aspire-wg up` with [the `wg-quick` steps](#ubuntu-bring-the-tunnel-up-with-wg-quick).
-
 ## 2. Open the application
 
 With the developer's `expose` running, open the URLs in a browser, for example `http://10.88.0.2:17000` for the Aspire dashboard.
@@ -524,8 +504,6 @@ aspire-wg down
 ---
 
 # Day-to-day operation
-
-On an Ubuntu server or consumer, use [`sudo wg-quick up wg0` and `down wg0`](#ubuntu-bring-the-tunnel-up-with-wg-quick) in place of `aspire-wg up` and `down`.
 
 | Task | Where | Command |
 |---|---|---|
@@ -581,7 +559,7 @@ aspire-wg --reset
 | `activate` | relay | Renew a consumer's session. Needs the tunnel up. |
 | `join` | server, consumer | Generate keys, redeem a token, write `wg0.conf`. `<token>` must come first. `--name` defaults to the hostname. |
 | `expose` | server | Publish AppHost endpoints on the VPN address. |
-| `up`, `down` | all | `wg-quick up/down` on `wg0.conf`. |
+| `up`, `down` | all | `wg-quick up/down` on `wg0.conf` (on [Ubuntu](#ubuntu), on its copy in `/etc/wireguard`). |
 | `status` | all | Peers, handshake age, transfer counters. |
 | `--reset` | all | Take the tunnel down and delete this machine's configuration (see below). |
 
@@ -593,6 +571,7 @@ State lives in `/etc/aspire-wg` on the relay, and in the directory named by `ASP
 |---|---|---|
 | `private.key` | all | This machine's WireGuard private key. Never copy it. |
 | `wg0.conf` | all | Generated WireGuard configuration. Rewritten by the relay when peers change. |
+| `/etc/wireguard/wg0.conf` | all, [Ubuntu](#ubuntu) only | Root-owned copy of `wg0.conf`, which `wg-quick` uses. |
 | `vpn-address` | server | This machine's VPN address and mask. Not secret. |
 | `network.json` | relay | Subnet, endpoint, listen port, relay public key, `serve` port. |
 | `state.json` | relay | Devices, relays, memberships and hashed invites (file-locked). |
@@ -613,6 +592,7 @@ sudo aspire-wg --reset     # relay
 
 `--reset` takes the tunnel down if it is up, then deletes the files above, including temporary and lock files, and the directory itself. It **does not ask for confirmation** and cannot be undone.
 
+- On Ubuntu, the copy in `/etc/wireguard/` is deleted too.
 - A directory that holds other files is kept, and so are those files.
 - If the tunnel cannot be taken down, nothing is deleted.
 - On a server or consumer, run it without `sudo`: `sudo` drops `ASPIRE_WG_DIR`, so the default directory would be reset instead.
@@ -643,7 +623,7 @@ sudo aspire-wg --reset     # relay
 | `join: ... is not an aspire-wg client configuration` | `ASPIRE_WG_DIR` holds a `wg0.conf` that aspire-wg did not write. Move it away deliberately, then join. |
 | `join: cannot reach the relay through the tunnel` | An enrolled machine joins further relays over the VPN: run `aspire-wg up` first. |
 | `expose` warns with `(409)` | This machine is a server in several relays: pass `--relay-id`. |
-| `wg-quick`: `/usr/bin/sudo: Permission denied` | Ubuntu's AppArmor profile. See [Ubuntu](#ubuntu-bring-the-tunnel-up-with-wg-quick). |
+| `/etc/wireguard/wg0.conf was not written by aspire-wg` | Another tunnel uses that file. If you no longer need it, take it down and move the file away. |
 | `wg-quick: Version mismatch: bash 3 detected` | macOS ships an old bash. See [macOS](#macos-install-a-newer-bash). |
 | `status`: `Operation not permitted` | On a server or consumer, use `sudo wg show`. |
 | `no configuration in /etc/aspire-wg (run init or join first)` | `ASPIRE_WG_DIR` is not set in this shell, or you ran the command with `sudo`. |
