@@ -146,7 +146,13 @@ Ubuntu confines `wg-quick` with an AppArmor profile, `/etc/apparmor.d/wg-quick` 
 /usr/bin/wg-quick: line 86: /usr/bin/sudo: Permission denied
 ```
 
-When this happens, `up`, `down` and `--reset` print the commands to run instead. `sudo aspire-wg up` does not help. `join` and `expose` still work as described, without `sudo`. For the tunnel, copy the config to `/etc/wireguard/` and use `wg-quick` directly:
+`sudo aspire-wg up` does not help: then `wg-quick` is refused the config itself, even as root, and the default `/etc/aspire-wg` is refused too:
+
+```
+/usr/bin/wg-quick: line 40: /home/you/.aspire-wg/wg0.conf: Permission denied
+```
+
+In both cases `up`, `down` and `--reset` print the commands to run instead. `join` and `expose` still work as described, without `sudo`. For the tunnel, copy the config to `/etc/wireguard/` and use `wg-quick` directly:
 
 ```bash
 sudo ls /etc/wireguard      # check that wg0.conf is not already there
@@ -164,7 +170,9 @@ sudo wg show
 
 Take the tunnel down before `--reset`: `--reset` cannot do it here, and it deletes nothing if that fails. It also does not delete the copy in `/etc/wireguard/`.
 
-The copy is owned by root, so programs running as you cannot change what `wg-quick` runs. Check the file before copying it again; it should contain no `PreUp`, `PostUp` or `PostDown` lines.
+These steps are for a server or consumer. A **relay** rewrites its `wg0.conf` on every enrolment and `revoke`, so a copy would go stale. A relay on Ubuntu with this profile has not been tested, and there are no verified steps for it.
+
+The copy is owned by root, so programs running as you cannot change what `wg-quick` runs. Check the file before copying it again; it should contain no `PostUp` or `PostDown` lines.
 
 ### macOS: install a newer bash
 
@@ -640,10 +648,8 @@ sudo aspire-wg --reset     # relay
 | `join: ... does not match --relay-key` | The responder is not the relay you expect. Check the endpoint and the key; do not proceed. |
 | `join: invite is for role "x", not "y"` | Wrong invite for this machine. Ask for a new one with the right `--role`. |
 | `join` fails with an invalid/expired token | Tokens are single-use and expire (default 15 min). Issue a new one. |
-| `join: ... is not an aspire-wg client configuration` | `ASPIRE_WG_DIR` holds a `wg0.conf` that aspire-wg did not write. Move it away deliberately, then join. |
-| `join: cannot reach the relay through the tunnel` | An enrolled machine joins further relays over the VPN: run `aspire-wg up` first. |
-| `expose` warns with `(409)` | This machine is a server in several relays: pass `--relay-id`. |
-| `wg-quick`: `/usr/bin/sudo: Permission denied` | Ubuntu's AppArmor profile. See [Ubuntu](#ubuntu-bring-the-tunnel-up-with-wg-quick). |
+| `join: ... wg0.conf already exists` | This machine already joined. `down` and remove the old config deliberately, then re-join. |
+| `wg-quick`: `/usr/bin/sudo: Permission denied`, or `wg0.conf: Permission denied` | Ubuntu's AppArmor profile. See [Ubuntu](#ubuntu-bring-the-tunnel-up-with-wg-quick). |
 | `wg-quick: Version mismatch: bash 3 detected` | macOS ships an old bash. See [macOS](#macos-install-a-newer-bash). |
 | `status`: `Operation not permitted` | On a server or consumer, use `sudo wg show`. |
 | `no configuration in /etc/aspire-wg (run init or join first)` | `ASPIRE_WG_DIR` is not set in this shell, or you ran the command with `sudo`. |
