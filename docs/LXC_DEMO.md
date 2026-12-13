@@ -8,7 +8,7 @@ It is the manual version of what the automated tests do. If you only want a pass
   consumer ── awgB ── relay ── awgA ── server ── awgN ══ host NAT ══ internet
  192.168.211.2   .211.1  .210.1   192.168.210.2  .212.2   (.212.1 = host)
 
-  VPN (WireGuard, 10.88.0.0/24):  server 10.88.0.2 ──▶ relay 10.88.0.1 ◀── consumer 10.88.0.3
+  VPN (WireGuard, 10.213.0.0/24):  server 10.213.0.2 ──▶ relay 10.213.0.1 ◀── consumer 10.213.0.3
 ```
 
 - **relay**: sits on both segments (`awgA`, `awgB`). It is the hub of the VPN and runs the firewall and the enrolment endpoint.
@@ -351,21 +351,21 @@ ct server   aspire-wg join "$TOK_SERVER"   --relay "$ENROL" --relay-key "$RELAY_
 ct consumer aspire-wg join "$TOK_CONSUMER" --relay "$ENROL" --relay-key "$RELAY_KEY" --name consumer --mode consumer
 ```
 
-Each prints `joined as <name> (<role>) with address 10.88.0.x`. Expect `10.88.0.2` for the server and `10.88.0.3` for the consumer. Bring both tunnels up, and look at the relay:
+Each prints `joined as <name> (<role>) with address 10.213.0.x`. Expect `10.213.0.2` for the server and `10.213.0.3` for the consumer. Bring both tunnels up, and look at the relay:
 
 ```bash
 ct server   aspire-wg up
 ct consumer aspire-wg up
 
 ct relay aspire-wg status          # two peers, both with a recent handshake
-ct server   ping -c1 -W3 10.88.0.1 # the relay, over the VPN
-ct consumer ping -c1 -W3 10.88.0.1
+ct server   ping -c1 -W3 10.213.0.1 # the relay, over the VPN
+ct consumer ping -c1 -W3 10.213.0.1
 ```
 
 Set the server's VPN address for later use:
 
 ```bash
-SERVER_VPN=10.88.0.2
+SERVER_VPN=10.213.0.2
 ```
 
 ## 10. Run the site and expose it
@@ -412,8 +412,8 @@ Expect something like:
 
 ```
 exposed on the VPN:
-  http://10.88.0.2:<WEB_PORT>  web/http
-  http://10.88.0.2:<API_PORT>  api/http
+  http://10.213.0.2:<WEB_PORT>  web/http
+  http://10.213.0.2:<API_PORT>  api/http
 ```
 
 Verify that the ports reached the relay, in its state and in its firewall:
@@ -435,7 +435,7 @@ ct consumer curl -sS -o /dev/null -w 'API: %{http_code}\n' --max-time 5 http://$
 
 The front end answers `200` with the template's HTML; the API answers with whatever status its root route returns (any HTTP status shows the path works). The page that the consumer sees is served by an AppHost that listens on loopback on a machine with no route from the consumer other than the VPN.
 
-**With a real browser.** In a real setup the consumer is a laptop with a browser, and the URL is simply `http://10.88.0.2:<WEB_PORT>`. In this lab the consumer is a headless container, so `curl` is the stand-in.
+**With a real browser.** In a real setup the consumer is a laptop with a browser, and the URL is simply `http://10.213.0.2:<WEB_PORT>`. In this lab the consumer is a headless container, so `curl` is the stand-in.
 
 ## 12. Verify the security properties
 
@@ -456,7 +456,7 @@ ct consumer curl -s --max-time 2 http://$SERVER_VPN:9/ ; echo "exit $? (expect n
 **The server cannot initiate towards the consumer:**
 
 ```bash
-ct server ping -c1 -W2 10.88.0.3 ; echo "exit $? (expect nonzero)"
+ct server ping -c1 -W2 10.213.0.3 ; echo "exit $? (expect nonzero)"
 ```
 
 **`expose` never listens on a wildcard address:**
@@ -537,7 +537,7 @@ Useful variables: `ASPIRE_WG_LXC_ROOTFS` and `ASPIRE_WG_LXC_ROOTFS_ASPIRE` (use 
 | `aspire new` hangs | it is waiting on a prompt; make sure `--non-interactive` is there. |
 | `aspire run` fails with `Service frontend should have valid address` | `localhost` does not resolve in the container: `/etc/hosts` is missing (`ct server getent hosts localhost` prints nothing). `mkct` writes it; add it by hand to an existing container. |
 | `aspire run` shows only one endpoint, or none | the npm install is still running; repeat the `until` loop in 10.1. Logs: `ct server sh -c 'ls -t /root/.aspire/logs | head'`. |
-| `expose` prints `NOT exposed` | the port could not be bound on `10.88.0.2`. Is the tunnel up (`ct server ip -br addr show wg0`)? |
+| `expose` prints `NOT exposed` | the port could not be bound on `10.213.0.2`. Is the tunnel up (`ct server ip -br addr show wg0`)? |
 | `join` is refused | the token was already used or has expired (create a new invite), the relay key or role did not match (nothing is written, by design), or `wg0.conf` already exists (`aspire-wg down` and remove it deliberately). |
 | Consumer gets "connection refused" instead of a timeout | the relay let it through but nothing listens: the AppHost stopped, or `expose` is not running. A **timeout** means the relay's firewall dropped it: the port was not announced yet (wait one `expose` interval) or was never an Aspire endpoint. |
 | Leftover state after an aborted run | `lxc-ls -P /var/lib/lxc`, then step 13. `mkct` refuses to reuse a name that already exists, on purpose, so it can never overwrite someone else's container. |

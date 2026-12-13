@@ -97,7 +97,8 @@ func read(t *testing.T, p string) string {
 
 func initRelay(t *testing.T, env Env, extra ...string) {
 	t.Helper()
-	args := append([]string{"init", "intermediate", "--endpoint", "relay.example.com:51820"}, extra...)
+	// The fixtures' addresses are in this subnet; a --subnet in extra wins.
+	args := append([]string{"init", "intermediate", "--endpoint", "relay.example.com:51820", "--subnet", "10.88.0.0/24"}, extra...)
 	if err := Run(context.Background(), env, args); err != nil {
 		t.Fatal(err)
 	}

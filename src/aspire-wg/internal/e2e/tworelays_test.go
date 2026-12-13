@@ -243,7 +243,7 @@ func TestTwoRelaysStayIsolatedOnOneInterface(t *testing.T) {
 	l.join("server2", relayB, "server", "dev")
 	l.join("consumer2", relayB, "consumer", "biz")
 	server, server2 := l.vpn["server"], l.vpn["server2"]
-	relayVPN := "10.88.0.1"
+	relayVPN := "10.213.0.1"
 
 	l.background("server", "web", "exec healthd -listen 127.0.0.1:5000 -name web")
 	l.background("server", "shared", "exec healthd -listen 127.0.0.1:5001 -name shared")

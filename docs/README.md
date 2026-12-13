@@ -39,13 +39,13 @@ Neither computer is reachable from the Internet (NAT, corporate firewall, no pub
  ┌──────────────────┐        ┌─────────────────┐        ┌──────────────────┐
  │ Aspire AppHost   │        │                 │        │ browser          │
  │ role: server     │──wg───▶│ intermediate    │◀──wg───│ role: consumer   │
- │ 10.88.0.2        │  UDP   │ 10.88.0.1       │  UDP   │ 10.88.0.3        │
+ │ 10.213.0.2        │  UDP   │ 10.213.0.1       │  UDP   │ 10.213.0.3        │
  └──────────────────┘        │ :51820 (wg)     │        └──────────────────┘
                              │ :51821 (enrol)  │
                              └─────────────────┘
 ```
 
-Both clients dial **out** to the relay, so no inbound ports are needed on either client. The relay forwards packets between the two peers, so the tester reaches `http://10.88.0.2:<port>` as if the developer machine were on the same LAN.
+Both clients dial **out** to the relay, so no inbound ports are needed on either client. The relay forwards packets between the two peers, so the tester reaches `http://10.213.0.2:<port>` as if the developer machine were on the same LAN.
 
 ## Modes
 
@@ -60,7 +60,8 @@ Any number of servers and consumers can join one relay.
 ## WireGuard design
 
 - **Topology**: hub and spoke. The relay is the hub.
-- **Addressing**: one private IPv4 subnet, default `10.88.0.0/24`, interface `wg0`. The relay takes the first host address (`10.88.0.1`); peers get the lowest free address after it. The subnet may be changed at `init` (no smaller than a `/29`).
+- **Addressing**: one private IPv4 subnet, default `10.213.0.0/24`, interface `wg0`. The relay takes the first host address (`10.213.0.1`); peers get the lowest free address after it. The subnet may be changed at `init` (no smaller than a `/29`).
+- **The subnet must not be in use** on the relay, a server or a consumer. `join` refuses a subnet that overlaps a network of one of this machine's interfaces; routes through a gateway are not checked, and neither is `init` on the relay. A relay keeps the subnet it was initialised with: relays made before the default changed are on `10.88.0.0/24`, which collides with Podman's default network (`10.88.0.0/16`).
 - **Keys**: each machine generates its own key pair locally. Private keys never leave the machine; only public keys are sent to the relay.
 - **Relay config**: one `[Peer]` per client with `AllowedIPs` restricted to that client's `/32`. An `nft` table `inet aspire_wg` is loaded before the interface comes up (`PreUp`) and removed when it goes down, and IP forwarding is enabled (`net.ipv4.ip_forward=1`).
 - **Client config**: one `[Peer]` pointing at the relay, with `AllowedIPs` set to the VPN subnet and `PersistentKeepalive = 25` so NAT mappings stay open.
@@ -217,7 +218,7 @@ sudo aspire-wg init intermediate --endpoint relay.example.com:51820
 ```
 
 - `--endpoint host:port` (required): how clients reach the relay. The port is also the WireGuard listen port.
-- `--subnet CIDR` (default `10.88.0.0/24`): the VPN subnet. IPv4, no smaller than `/29`.
+- `--subnet CIDR` (default `10.213.0.0/24`): the VPN subnet. IPv4, no smaller than `/29`.
 
 There is no port list to configure: the relay opens nothing by itself. `expose` announces the ports it forwards, and consumers may reach exactly those on that server. `--ports auto` is still accepted and changes nothing; fixed port lists were removed.
 
@@ -408,7 +409,7 @@ What happens:
 6. On a server, the VPN address is also written to `vpn-address` (mode `0644`), and the directory is made searchable (not listable) by other users, so that `expose` can run without root.
 
 ```
-joined as dev-anna (server) with address 10.88.0.2
+joined as dev-anna (server) with address 10.213.0.2
 bring the tunnel up with: aspire-wg up
 ```
 
@@ -444,8 +445,8 @@ aspire-wg expose
 
 ```
 exposed on the VPN:
-  http://10.88.0.2:17000  aspire-dashboard/http
-  https://10.88.0.2:7123  web/https (certificate is issued for localhost)
+  http://10.213.0.2:17000  aspire-dashboard/http
+  https://10.213.0.2:7123  web/https (certificate is issued for localhost)
 ```
 
 Options:
@@ -463,7 +464,7 @@ Behaviour to know:
 - The tunnel must be up first, because the VPN address has to exist locally to be bound.
 - Run `expose` in the directory of the AppHost, or pass `--apphost`.
 - Run it as the user who runs the AppHost, without `sudo`. It needs the same `ASPIRE_WG_DIR` as `join`.
-- A server that joined with an earlier version has no `vpn-address` file. Pass both addresses, `aspire-wg expose --bind 10.88.0.2 --relay http://10.88.0.1:51821` (use your own), or join again with a new invite.
+- A server that joined with an earlier version has no `vpn-address` file. Pass both addresses, `aspire-wg expose --bind 10.213.0.2 --relay http://10.213.0.1:51821` (use your own), or join again with a new invite.
 - Stop it with Ctrl+C. Forwards are closed.
 
 Tell the tester the printed URLs.
@@ -489,7 +490,7 @@ sudo wg show
 
 ## 2. Open the application
 
-With the developer's `expose` running, open the URLs in a browser, for example `http://10.88.0.2:17000` for the Aspire dashboard.
+With the developer's `expose` running, open the URLs in a browser, for example `http://10.213.0.2:17000` for the Aspire dashboard.
 
 Only TCP traffic to **ports announced by servers** passes the relay. You cannot reach other consumers or the relay's own services through the tunnel.
 
@@ -519,7 +520,7 @@ aspire-wg down
 
 ```
 peer <public key>
-  allowed 10.88.0.2/32, endpoint 198.51.100.7:41234
+  allowed 10.213.0.2/32, endpoint 198.51.100.7:41234
   handshake 12s ago, rx 3.4 KiB, tx 18.0 KiB
 ```
 
@@ -618,6 +619,8 @@ sudo aspire-wg --reset     # relay
 | `not a relay (run aspire-wg init intermediate first)` | You ran a relay command on a machine without `network.json`, or `ASPIRE_WG_DIR` differs from the one used at `init`. |
 | `init: ... already initialised; refusing to overwrite keys` | Intentional. Use the existing relay, or remove the directory deliberately if you really want a new one. |
 | `join: ... does not match --relay-key` | The responder is not the relay you expect. Check the endpoint and the key; do not proceed. |
+| `join: the VPN subnet ... overlaps ...` | This machine already uses part of the VPN subnet. The relay has registered the machine and the invite is spent: revoke the name on the relay, then remove the named network or use a relay with another `--subnet`, and join with a new invite. |
+| Tunnel up with a handshake, but nothing answers, and `ip route get <relay VPN address>` says `local` | A local network, often Podman's, holds the relay's VPN address (a machine that joined before `join` checked this). Move the relay to another subnet and join again. |
 | `join: invite is for role "x", not "y"` | Wrong invite for this machine. Ask for a new one with the right `--role`. |
 | `join` fails with an invalid/expired token | Tokens are single-use and expire (default 15 min). Issue a new one. |
 | `join: ... is not an aspire-wg client configuration` | `ASPIRE_WG_DIR` holds a `wg0.conf` that aspire-wg did not write. Move it away deliberately, then join. |

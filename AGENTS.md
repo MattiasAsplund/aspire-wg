@@ -6,7 +6,7 @@
 
 ## Architecture
 
-Three kinds of machine take part in one VPN (default subnet `10.88.0.0/24`, interface `wg0`):
+Three kinds of machine take part in one VPN (default subnet `10.213.0.0/24`, interface `wg0`):
 
 - **Relay ("intermediate")**: a publicly reachable host that runs WireGuard as the hub. It holds the peer list, hands out addresses (the relay itself takes the first host address), and enforces an `nft` firewall: between peers, **consumers may reach only the ports that servers in the same relay announced, and only while they have a session**; on the relay host, peers reach only the enrolment port and ping. Traffic not using `wg0` is not filtered.
 - **Server**: the machine running the Aspire AppHost. It joins the VPN and runs `expose`, which publishes the AppHost's loopback HTTP(S) endpoints on its VPN address.
@@ -14,7 +14,7 @@ Three kinds of machine take part in one VPN (default subnet `10.88.0.0/24`, inte
 
 ### Enrolment
 
-The relay admin creates a single-use, time-limited invite token for a role (`invite --role server|consumer`; tokens are stored only as SHA-256 hashes). A new machine runs `join <token> --relay URL --name NAME`, generates its own key pair locally (the private key never leaves the machine), and sends only its public key to the relay's plain-HTTP enrolment endpoint (`serve`, port 51821, `POST /v1/join`). The relay registers the peer, reloads WireGuard without dropping tunnels, and returns the address, subnet and endpoint. `--relay-key` pins the relay's public key and `--mode` pins the expected role, so a client refuses a mismatching relay or invite. `revoke <name>` removes a peer.
+The relay admin creates a single-use, time-limited invite token for a role (`invite --role server|consumer`; tokens are stored only as SHA-256 hashes). A new machine runs `join <token> --relay URL --name NAME`, generates its own key pair locally (the private key never leaves the machine), and sends only its public key to the relay's plain-HTTP enrolment endpoint (`serve`, port 51821, `POST /v1/join`). The relay registers the peer, reloads WireGuard without dropping tunnels, and returns the address, subnet and endpoint. `--relay-key` pins the relay's public key and `--mode` pins the expected role, so a client refuses a mismatching relay or invite. On its first join a machine also refuses a VPN subnet that overlaps one of its own networks (`cli/local_networks.go`). `revoke <name>` removes a peer.
 
 `/v1/join` is for new devices; its response names the joined relay (`relay_id`). An enrolled device joins a further relay with `POST /v1/memberships` (`token`, `name`), accepted only over the VPN: the relay identifies the device by its source address, so knowing a public key is not enough to add a machine to a relay. On an enrolled machine `join` does this through the tunnel; an optional `role` makes the relay refuse an invite for another role.
 
