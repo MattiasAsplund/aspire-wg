@@ -20,7 +20,7 @@ const (
 	installedMarker = "# Installed by aspire-wg"
 
 	readScript  = `if [ -e "$1" ]; then cat "$1"; fi`
-	writeScript = `umask 077 && cat > "$1.tmp" && mv "$1.tmp" "$1"`
+	writeScript = `umask 077 && mkdir -p "${1%/*}" && cat > "$1.tmp" && mv "$1.tmp" "$1"`
 )
 
 // WireGuardDir returns the directory wg-quick has to read its configuration

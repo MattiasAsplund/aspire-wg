@@ -269,3 +269,18 @@ func TestAnUbuntuRelayReloadsFromTheInstalledConfig(t *testing.T) {
 		t.Errorf("calls %v", r.calls)
 	}
 }
+
+// wireguard-tools does not always leave a directory behind.
+func TestUpOnUbuntuCreatesTheMissingSystemDirectory(t *testing.T) {
+	env, _ := ubuntuEnv(t, "", clientConf)
+	env.WireGuardDir = filepath.Join(env.WireGuardDir, "wireguard")
+	if err := command(env, "up"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(read(t, installedPath(env)), clientConf) {
+		t.Error("not installed")
+	}
+	if fi, err := os.Stat(env.WireGuardDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("directory: %v %v", fi, err)
+	}
+}
