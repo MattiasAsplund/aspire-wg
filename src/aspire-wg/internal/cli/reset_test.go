@@ -27,6 +27,7 @@ func (r *resetRunner) Run(stdin, name string, args ...string) (string, error) {
 var stateFiles = []string{
 	"private.key", "wg0.conf", "network.json", "state.json", "state.json.lock", "vpn-address",
 	"private.key.tmp", "wg0.conf.tmp", "network.json.tmp", "state.json.tmp", "vpn-address.tmp",
+	"state.json.v1", "state.json.v1.tmp",
 }
 
 func resetEnv(t *testing.T, up string, files ...string) (Env, *resetRunner) {

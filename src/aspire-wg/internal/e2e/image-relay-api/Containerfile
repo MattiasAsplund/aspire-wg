@@ -1,0 +1,6 @@
+# Root filesystem for the relay API end-to-end test: the tools of ../image, plus
+# PostgreSQL for the API's database (the test runs it inside the relay).
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends wireguard-tools nftables iproute2 procps curl iputils-ping ca-certificates postgresql \
+ && rm -rf /var/lib/apt/lists/*

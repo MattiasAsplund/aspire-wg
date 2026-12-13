@@ -221,10 +221,10 @@ From here on `192.168.250.1` is "the relay's public address" and is used as `REL
 
 ## 7. Set up the relay
 
-Initialise the relay. `--ports auto` is deliberate: Aspire picks its endpoint ports at random on every run, so the relay cannot know them in advance. With `auto`, the relay opens a port to consumers only when a server announces that it is forwarding it (and closes it again when the server stops).
+Initialise the relay. There is no port list: Aspire picks its endpoint ports at random on every run, so the relay opens a port to consumers only when a server announces that it is forwarding it (and closes it again when the server stops).
 
 ```bash
-INIT_OUT=$(ct relay aspire-wg init intermediate --endpoint 192.168.250.1:51820 --ports auto)
+INIT_OUT=$(ct relay aspire-wg init intermediate --endpoint 192.168.250.1:51820)
 echo "$INIT_OUT"
 RELAY_KEY=$(echo "$INIT_OUT" | sed -n 's/.*public key \(\S*\).*/\1/p')
 echo "RELAY_KEY=$RELAY_KEY"
@@ -244,7 +244,7 @@ sleep 1
 ct relay curl -s -o /dev/null -w '%{http_code}\n' --max-time 2 http://192.168.250.1:51821/
 ```
 
-Any HTTP status (even 404/405) means the enrolment endpoint is answering. Look at the firewall the relay installed. Forwarding is dropped by default and consumers may reach servers only:
+Any HTTP status (even 404/405) means the enrolment endpoint is answering. Look at the firewall the relay installed. Nothing passes between peers until a server announces a port:
 
 ```bash
 ct relay nft list table inet aspire_wg
@@ -398,7 +398,7 @@ API_PORT=<API port>
 
 ### 10.2 Expose the endpoints on the VPN
 
-`expose` reads `aspire describe`, and for every running `http`/`https` endpoint listens on the server's **VPN address** at the same port and forwards to `127.0.0.1`. Because the relay was initialised with `--ports auto`, the server also announces each port it forwards, so the relay opens exactly those in its firewall.
+`expose` reads `aspire describe`, and for every running `http`/`https` endpoint listens on the server's **VPN address** at the same port and forwards to `127.0.0.1`. The server also announces each port it forwards, so the relay opens exactly those in its firewall.
 
 Run it in the AppHost directory, in the background:
 
@@ -419,8 +419,8 @@ exposed on the VPN:
 Verify that the ports reached the relay, in its state and in its firewall:
 
 ```bash
-ct relay cat /etc/aspire-wg/state.json                 # the server peer lists its ports
-ct relay nft list chain inet aspire_wg forward         # a `tcp dport { … }` rule contains both ports
+ct relay cat /etc/aspire-wg/state.json                 # the server membership lists its ports
+ct relay nft list set inet aspire_wg access            # one "consumer . server . port" entry per port
 ```
 
 ## 11. Open it from the consumer

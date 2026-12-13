@@ -6,7 +6,7 @@ import (
 )
 
 func TestPeerPortsReadsTheNamedPeersSortedPorts(t *testing.T) {
-	state := []byte(`{"peers":[{"Name":"consumer"},{"Name":"server","Ports":[43122,43121]}],"invites":[]}`)
+	state := []byte(`{"version":2,"peers":"moved to devices and memberships","memberships":[{"name":"consumer"},{"name":"server","ports":[43122,43121]}],"invites":[]}`)
 	got, err := peerPorts(state, "server")
 	if err != nil || !slices.Equal(got, []int{43121, 43122}) {
 		t.Fatalf("got %v, %v", got, err)
@@ -17,7 +17,7 @@ func TestPeerPortsReadsTheNamedPeersSortedPorts(t *testing.T) {
 }
 
 func TestPeerPortsFailsForUnknownPeerAndBadJSON(t *testing.T) {
-	if _, err := peerPorts([]byte(`{"peers":[]}`), "server"); err == nil {
+	if _, err := peerPorts([]byte(`{"memberships":[]}`), "server"); err == nil {
 		t.Error("unknown peer accepted")
 	}
 	if _, err := peerPorts([]byte(`not json`), "server"); err == nil {

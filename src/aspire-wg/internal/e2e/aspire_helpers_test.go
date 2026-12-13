@@ -10,7 +10,7 @@ import (
 // the relay's state.json.
 func peerPorts(stateJSON []byte, name string) ([]int, error) {
 	var st struct {
-		Peers []struct {
+		Memberships []struct {
 			Name  string
 			Ports []int
 		}
@@ -18,7 +18,7 @@ func peerPorts(stateJSON []byte, name string) ([]int, error) {
 	if err := json.Unmarshal(stateJSON, &st); err != nil {
 		return nil, err
 	}
-	for _, p := range st.Peers {
+	for _, p := range st.Memberships {
 		if p.Name == name {
 			ports := slices.Clone(p.Ports)
 			slices.Sort(ports)

@@ -88,7 +88,7 @@ func TestExposeUsesPublicAddressWhenConfigIsUnreadable(t *testing.T) {
 	unreadableConfig(t, env)
 	os.WriteFile(filepath.Join(env.Dir, "vpn-address"), []byte("10.88.0.7/24\n"), 0o644)
 	var urls []string
-	env.AnnouncePorts = func(_ context.Context, url string, _ []int) error {
+	env.AnnouncePorts = func(_ context.Context, url, _ string, _ []int) error {
 		urls = append(urls, url)
 		return nil
 	}

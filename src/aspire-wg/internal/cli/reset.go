@@ -7,6 +7,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"aspirewg/internal/relay"
 )
 
 // cmdReset removes this machine's aspire-wg configuration. Only files that
@@ -38,7 +40,7 @@ func cmdReset(env Env, args []string) error {
 	}
 
 	files := []string{"state.json.lock"}
-	for _, f := range []string{"private.key", iface + ".conf", "network.json", "state.json", publicAddressFile} {
+	for _, f := range []string{"private.key", iface + ".conf", "network.json", "state.json", "state.json" + relay.BackupSuffix, publicAddressFile} {
 		files = append(files, f, f+".tmp")
 	}
 	for _, f := range files {

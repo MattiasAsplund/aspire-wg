@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHealthz(t *testing.T) {
@@ -32,5 +34,33 @@ func TestUnknownPathIs404(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != 404 {
 		t.Fatalf("status %d", res.StatusCode)
+	}
+}
+
+// The revoke test needs a connection that stays open and keeps delivering.
+func TestStreamKeepsSendingUntilTheClientLeaves(t *testing.T) {
+	done := make(chan struct{})
+	h := handler("web")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r)
+		close(done)
+	}))
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewReader(res.Body)
+	for range 3 {
+		line, err := lines.ReadString('\n')
+		if err != nil || line != "tick web\n" {
+			t.Fatalf("got %q %v", line, err)
+		}
+	}
+	res.Body.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler kept running after the client left")
 	}
 }

@@ -1,5 +1,7 @@
-// Package enroll implements the join protocol: a client presents an invite
-// token and its public key and receives its address and the relay details.
+// Package enroll implements the protocol between clients and the relay host. A
+// new device presents an invite token and its public key and receives its
+// address and the relay details. An enrolled device can, over the VPN, join
+// further relays and announce its ports.
 package enroll
 
 import (
@@ -33,24 +35,32 @@ type JoinResponse struct {
 	Subnet         string      `json:"subnet"`
 	Endpoint       string      `json:"endpoint"`
 	RelayPublicKey string      `json:"relay_public_key"`
+	RelayID        string      `json:"relay_id"`
 }
 
-// Handler serves POST /v1/join. onChange runs after a peer is registered
-// (typically: rewrite the relay config and reload WireGuard).
-func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handler {
+// MembershipRequest adds an enrolled device to the relay of the invite.
+type MembershipRequest struct {
+	Token string      `json:"token"`
+	Name  string      `json:"name"`
+	Role  wgconf.Role `json:"role,omitempty"` // refuse an invite for another role
+}
+
+type MembershipResponse struct {
+	RelayID string      `json:"relay_id"`
+	Role    wgconf.Role `json:"role"`
+}
+
+// Handler serves POST /v1/join for new devices and, for enrolled devices over
+// the VPN, POST /v1/memberships and /v1/ports. onChange runs after the state
+// changed (typically: apply the firewall and reload WireGuard). After a consumer
+// joined a relay, startSession gives it its first session: redeeming the
+// single-use invite stands for signing in. It reports its own failures, since
+// the join has already happened.
+func Handler(s *relay.Store, n wgconf.Network, onChange func() error, startSession func(netip.Addr)) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/join", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
 		var req JoinRequest
-		if err := dec.Decode(&req); err != nil {
-			var tooBig *http.MaxBytesError
-			if errors.As(err, &tooBig) {
-				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-				return
-			}
-			http.Error(w, "malformed request", http.StatusBadRequest)
+		if !decode(w, r, &req) {
 			return
 		}
 		peer, err := s.Redeem(req.Token, req.Name, req.PublicKey)
@@ -72,6 +82,9 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 			http.Error(w, "peer registered but relay reload failed", http.StatusInternalServerError)
 			return
 		}
+		if peer.Role == wgconf.RoleConsumer {
+			startSession(peer.Address)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(JoinResponse{
 			Address:        peer.Address.String(),
@@ -79,41 +92,64 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 			Subnet:         n.Subnet.Masked().String(),
 			Endpoint:       n.Endpoint,
 			RelayPublicKey: n.RelayKey,
+			RelayID:        peer.RelayID,
 		})
 	})
+	mux.HandleFunc("POST /v1/memberships", func(w http.ResponseWriter, r *http.Request) {
+		addr, ok := vpnPeer(w, r, n)
+		if !ok {
+			return
+		}
+		var req MembershipRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		m, err := s.AddMembership(req.Token, addr, req.Name, req.Role)
+		switch {
+		case errors.Is(err, relay.ErrInvalidToken):
+			http.Error(w, "invalid token", http.StatusForbidden)
+			return
+		case errors.Is(err, relay.ErrNotFound):
+			http.Error(w, "not an enrolled device", http.StatusForbidden)
+			return
+		case errors.Is(err, relay.ErrInvalidName):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		case errors.Is(err, relay.ErrAlreadyMember), errors.Is(err, relay.ErrNameTaken), errors.Is(err, relay.ErrRoleMismatch):
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		case err != nil:
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if err := onChange(); err != nil {
+			http.Error(w, "joined but relay reload failed", http.StatusInternalServerError)
+			return
+		}
+		if m.Role == wgconf.RoleConsumer {
+			startSession(m.Address)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(MembershipResponse{RelayID: m.RelayID, Role: m.Role})
+	})
 	mux.HandleFunc("POST /v1/ports", func(w http.ResponseWriter, r *http.Request) {
-		// Authentication is the WireGuard source address: only a tunnel
-		// carrying a peer's key can originate it. Refuse anything that did not
-		// arrive on the relay's own VPN address, so the public listener cannot
-		// be used to claim a VPN address.
-		if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
-			if ap, err := netip.ParseAddrPort(la.String()); err != nil || ap.Addr().Unmap() != wgconf.RelayAddr(n.Subnet) {
-				http.Error(w, "not available here", http.StatusForbidden)
-				return
-			}
-		}
-		ap, err := netip.ParseAddrPort(r.RemoteAddr)
-		if err != nil || !n.Subnet.Contains(ap.Addr().Unmap()) {
-			http.Error(w, "not a VPN peer", http.StatusForbidden)
+		addr, ok := vpnPeer(w, r, n)
+		if !ok {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
 		var req portsRequest
-		if err := dec.Decode(&req); err != nil {
-			var tooBig *http.MaxBytesError
-			if errors.As(err, &tooBig) {
-				http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
-				return
-			}
-			http.Error(w, "malformed request", http.StatusBadRequest)
+		if !decode(w, r, &req) {
 			return
 		}
-		changed, err := s.SetPorts(ap.Addr().Unmap(), req.Ports)
+		changed, err := s.SetPorts(addr, req.RelayID, req.Ports)
 		switch {
 		case errors.Is(err, relay.ErrNotFound):
+			// The same answer for a relay that does not exist, so that relay
+			// IDs cannot be probed.
 			http.Error(w, "not a registered server", http.StatusForbidden)
+			return
+		case errors.Is(err, relay.ErrAmbiguousRelay):
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		case errors.Is(err, relay.ErrInvalidPorts):
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -133,55 +169,99 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handl
 	return mux
 }
 
-type portsRequest struct {
-	Ports []int `json:"ports"`
+// vpnPeer returns the VPN address a request came from, or refuses it.
+// Authentication is that address: only a tunnel carrying a device's key can
+// originate it. Anything that did not arrive on the relay's own VPN address is
+// refused, so the public listener cannot be used to claim a VPN address.
+func vpnPeer(w http.ResponseWriter, r *http.Request, n wgconf.Network) (netip.Addr, bool) {
+	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		if ap, err := netip.ParseAddrPort(la.String()); err != nil || ap.Addr().Unmap() != wgconf.RelayAddr(n.Subnet) {
+			http.Error(w, "not available here", http.StatusForbidden)
+			return netip.Addr{}, false
+		}
+	}
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil || !n.Subnet.Contains(ap.Addr().Unmap()) {
+		http.Error(w, "not a VPN peer", http.StatusForbidden)
+		return netip.Addr{}, false
+	}
+	return ap.Addr().Unmap(), true
 }
 
-// Join calls the relay's enrolment endpoint.
-func Join(ctx context.Context, baseURL string, req JoinRequest) (JoinResponse, error) {
-	body, _ := json.Marshal(req)
-	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/join", bytes.NewReader(body))
+// decode reads a small JSON request into v, or refuses it.
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			http.Error(w, "request too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
+		http.Error(w, "malformed request", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+type portsRequest struct {
+	RelayID string `json:"relay_id,omitempty"`
+	Ports   []int  `json:"ports"`
+}
+
+// send posts body to the relay. A status other than 200 is an error that
+// starts with refusal; otherwise the response is decoded into out, if given.
+func send(ctx context.Context, baseURL, path, refusal string, body, out any) error {
+	b, err := json.Marshal(body)
 	if err != nil {
-		return JoinResponse{}, err
+		return err
+	}
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(b))
+	if err != nil {
+		return err
 	}
 	hr.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(hr)
 	if err != nil {
-		return JoinResponse{}, err
+		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return JoinResponse{}, fmt.Errorf("enrolment refused (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("%s (%d): %s", refusal, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(out)
+}
+
+// Join calls the relay's enrolment endpoint.
+func Join(ctx context.Context, baseURL string, req JoinRequest) (JoinResponse, error) {
 	var out JoinResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBody)).Decode(&out); err != nil {
+	if err := send(ctx, baseURL, "/v1/join", "enrolment refused", req, &out); err != nil {
 		return JoinResponse{}, err
 	}
 	return out, nil
 }
 
-// AnnouncePorts tells the relay which TCP ports this server publishes. It
-// must be sent over the VPN to the relay's VPN address: the relay identifies
-// the server by its (WireGuard-authenticated) source address.
-func AnnouncePorts(ctx context.Context, baseURL string, ports []int) error {
+// AddMembership joins another relay. It must be sent over the VPN to the
+// relay's VPN address: the relay identifies the device by its source address.
+func AddMembership(ctx context.Context, baseURL string, req MembershipRequest) (MembershipResponse, error) {
+	var out MembershipResponse
+	if err := send(ctx, baseURL, "/v1/memberships", "relay refused to add this machine", req, &out); err != nil {
+		return MembershipResponse{}, err
+	}
+	return out, nil
+}
+
+// AnnouncePorts tells the relay which TCP ports this server publishes for a
+// relay; relayID may be empty if it is a server in only one. Like
+// AddMembership, it must be sent over the VPN.
+func AnnouncePorts(ctx context.Context, baseURL, relayID string, ports []int) error {
 	if ports == nil {
 		ports = []int{}
 	}
-	body, _ := json.Marshal(portsRequest{Ports: ports})
-	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/ports", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	hr.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(hr)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("relay refused the port list (%d): %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return nil
+	return send(ctx, baseURL, "/v1/ports", "relay refused the port list", portsRequest{RelayID: relayID, Ports: ports}, nil)
 }
