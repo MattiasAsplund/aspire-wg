@@ -182,7 +182,7 @@ func TestAgentEnrolsAndRenewsForOneUserOnly(t *testing.T) {
 		}
 		return nil
 	})
-	l.sh("consumer", "ping -c1 -W3 10.88.0.1") // the tunnel is up
+	l.sh("consumer", "ping -c1 -W3 10.213.0.1") // the tunnel is up
 
 	// Enrolling gives no access by itself.
 	l.refused("consumer", server, 5000)
