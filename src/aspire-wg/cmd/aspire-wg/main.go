@@ -60,6 +60,7 @@ func main() {
 		NewForwarder:  func(b netip.Addr) (cli.Forwarder, error) { return forward.New(b) },
 		Sleep:         sleep,
 		AnnouncePorts: enroll.AnnouncePorts,
+		LocalNetworks: cli.LocalNetworks,
 	}
 	if err := cli.Run(ctx, env, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "aspire-wg:", err)

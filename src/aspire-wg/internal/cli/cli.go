@@ -27,8 +27,9 @@ import (
 )
 
 const (
-	iface       = wgconf.Interface
-	defaultNet  = "10.88.0.0/24"
+	iface = wgconf.Interface
+	// Clear of the usual container networks; Podman takes 10.88.0.0/16.
+	defaultNet  = "10.213.0.0/24"
 	defaultPort = 51820
 	enrolPort   = wgconf.DefaultEnrolPort
 
@@ -72,6 +73,10 @@ type Env struct {
 	// AddMembership asks the relay (over the VPN) to add this machine to
 	// another relay. nil means enroll.AddMembership.
 	AddMembership func(ctx context.Context, relayURL string, req enroll.MembershipRequest) (enroll.MembershipResponse, error)
+
+	// LocalNetworks lists the networks this machine is already on, so that join
+	// can refuse a VPN subnet that collides with one. nil disables the check.
+	LocalNetworks func() ([]LocalNetwork, error)
 
 	// OpenBrowser is given the sign-in page, which is also printed. nil: only printed.
 	OpenBrowser func(page string)
@@ -530,6 +535,10 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 	if enrolled {
 		return env.joinAnother(ctx, *relayURL, *pin, enroll.MembershipRequest{Token: token, Name: *name, Role: wgconf.Role(*mode)})
 	}
+	local, err := env.localNetworks()
+	if err != nil {
+		return err
+	}
 	priv, pub, err := env.genKeys()
 	if err != nil {
 		return err
@@ -551,6 +560,9 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 	subnet, err := netip.ParsePrefix(resp.Subnet)
 	if err != nil {
 		return err
+	}
+	if err := checkSubnet(subnet, local); err != nil {
+		return fmt.Errorf("join: %w\nthe invite is used up and the relay has registered this machine: run `aspire-wg revoke %s` on the relay host (with --relay-id %s if it has several relays), then remove that network or use a relay with another subnet, and join with a new invite", err, *name, resp.RelayID)
 	}
 	if err := os.MkdirAll(env.Dir, 0o700); err != nil {
 		return err

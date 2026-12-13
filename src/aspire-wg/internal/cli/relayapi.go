@@ -165,6 +165,13 @@ func joinAPI(ctx context.Context, env Env, args []string) error {
 		return err
 	}
 	priv, pub := tunnel.private, ""
+	var local []LocalNetwork
+	if !tunnel.enrolled {
+		// An enrolled machine keeps its tunnel, which is on the VPN subnet.
+		if local, err = env.localNetworks(); err != nil {
+			return err
+		}
+	}
 	if tunnel.enrolled {
 		out, err := env.Runner.Run(priv, "wg", "pubkey")
 		if err != nil {
@@ -197,7 +204,7 @@ func joinAPI(ctx context.Context, env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	return env.writeEnrolment(tunnel, priv, *mode, got)
+	return env.writeEnrolment(tunnel, priv, *mode, *name, local, got)
 }
 
 type tunnel struct {
@@ -236,7 +243,7 @@ func (e Env) currentTunnel() (tunnel, error) {
 	return t, nil
 }
 
-func (e Env) writeEnrolment(t tunnel, priv, mode string, got relayapi.Enrolment) error {
+func (e Env) writeEnrolment(t tunnel, priv, mode, name string, local []LocalNetwork, got relayapi.Enrolment) error {
 	if got.Role != mode {
 		return fmt.Errorf("join: asked to be a %s, answered %q; not writing configuration", mode, got.Role)
 	}
@@ -254,6 +261,9 @@ func (e Env) writeEnrolment(t tunnel, priv, mode string, got relayapi.Enrolment)
 			return errors.New("join: this machine is enrolled with another relay host; its configuration is unchanged")
 		}
 	} else {
+		if err := checkSubnet(subnet, local); err != nil {
+			return fmt.Errorf("join: %w\nthe relay has registered this machine as %q: remove that device in the relay service, then remove that network and join again", err, name)
+		}
 		if err := os.MkdirAll(e.Dir, 0o700); err != nil {
 			return err
 		}
