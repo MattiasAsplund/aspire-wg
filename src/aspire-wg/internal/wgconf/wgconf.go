@@ -72,6 +72,9 @@ func RenderClient(privateKey string, addr netip.Addr, n Network) string {
 	return b.String()
 }
 
+// ForwardingHook is the line of a relay's config that enables IP forwarding.
+const ForwardingHook = "PostUp = sysctl -w net.ipv4.ip_forward=1\n"
+
 // RenderRelay returns the relay's wg-quick config: one peer per device, and the
 // firewall for members loaded before the interface exists. The firewall is
 // inline, not a file: Ubuntu's AppArmor profile lets nft under wg-quick talk to
@@ -83,7 +86,7 @@ func RenderRelay(privateKey string, n Network, members []Member) string {
 	for _, statement := range firewall(n, members) {
 		fmt.Fprintf(&b, "PreUp = nft '%s'\n", statement)
 	}
-	b.WriteString("PostUp = sysctl -w net.ipv4.ip_forward=1\n")
+	b.WriteString(ForwardingHook)
 	b.WriteString("PostDown = nft delete table inet aspire_wg\n")
 	seen := map[netip.Addr]bool{}
 	for _, m := range members {

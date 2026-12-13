@@ -51,9 +51,12 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	home, _ := os.UserHomeDir() // without a home, aspire is looked up on PATH
+	home, _ := os.UserHomeDir()                  // without a home, aspire is looked up on PATH
+	release, _ := os.ReadFile("/etc/os-release") // absent: not Ubuntu
 	env := cli.Env{
-		Dir: dir, Runner: execRunner{}, Aspire: cli.AspireCommand(runtime.GOOS, home), GOOS: runtime.GOOS, Out: os.Stdout, Now: time.Now, Rand: rand.Reader,
+		WireGuardDir: cli.WireGuardDir(runtime.GOOS, string(release)),
+		Sudo:         os.Geteuid() != 0,
+		Dir:          dir, Runner: execRunner{}, Aspire: cli.AspireCommand(runtime.GOOS, home), GOOS: runtime.GOOS, Out: os.Stdout, Now: time.Now, Rand: rand.Reader,
 		NewForwarder:  func(b netip.Addr) (cli.Forwarder, error) { return forward.New(b) },
 		Sleep:         sleep,
 		AnnouncePorts: enroll.AnnouncePorts,
