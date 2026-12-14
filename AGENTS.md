@@ -22,6 +22,10 @@ The relay admin creates a single-use, time-limited invite token for a role (`inv
 
 `/v1/join` is for new devices; its response names the joined relay (`relay_id`). An enrolled device joins a further relay with `POST /v1/memberships` (`token`, `name`), accepted only inside the tunnel: the relay identifies the device by its source address, which WireGuard ties to its key, so knowing a public key is not enough to add a machine to a relay. On an enrolled machine `join` does this through a tunnel of its own, so `expose`/`connect` must be stopped; an optional `role` makes the relay refuse an invite for another role.
 
+### Deep links
+
+`register-links` has the user's desktop hand `aspire-wg://` links to `aspire-wg open`, in a terminal window (Linux: a desktop entry; Windows: `HKCU\Software\Classes`; macOS: a script application in `~/Applications`). It is per user and needs no privileges; `--remove` undoes it. The relay service's join page makes the link, `aspire-wg://join?relay-api=URL#CODE`. Any web page can make one too, so `open` is deliberately narrow: exactly that form, one argument and no flags, a relay API that `relayapi` accepts and that is plain printable ASCII, and only a consumer join, after the address has been shown and the person has answered `y`. It hands the sign-in page to the system's browser launcher (`xdg-open`, `open`, `rundll32 url.dll`; http(s) pages only, and the page is printed too), which the other commands do not. It then waits for Enter, as its window closes with it. The code becomes a process argument; this is accepted on the same grounds as the code in a link's fragment.
+
 ### Announced ports
 
 Aspire picks its endpoint ports at random on every run, so there is no static port list. The relay opens nothing by default; `expose` announces the ports it actually forwards (`POST /v1/ports` in the tunnel, only when the set changes, retried on failure, cleared on exit). `relay_id` names the relay the ports are for; it may be left out only if the device is a server in exactly one (409 otherwise), and a relay the device does not serve is refused like an unknown one (403). `expose --relay-id` sends it, and `--share ID=APPHOST` shares one AppHost in each of several relays.
@@ -52,9 +56,11 @@ aspire-wg connect [--interval 5s]
 aspire-wg revoke [--relay-id ID] <name>
 aspire-wg activate [--relay-id ID] <name>
 aspire-wg status
+aspire-wg register-links [--remove]
+aspire-wg open aspire-wg://join?relay-api=URL#CODE
 ```
 
-State and keys live in `$ASPIRE_WG_DIR`, by default the user's configuration directory (`~/.config/aspire-wg`): `private.key`, `wg0.conf` (clients; read by `aspire-wg`, not for `wg-quick`), and on the relay `network.json` and `state.json`. Files with secrets are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships, sessions and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. `invite` and `revoke` need `--relay-id` once there are several relays, and never pick one. `expose` needs the `aspire` CLI; nothing else is run.
+State and keys live in `$ASPIRE_WG_DIR`, by default the user's configuration directory (`~/.config/aspire-wg`): `private.key`, `wg0.conf` (clients; read by `aspire-wg`, not for `wg-quick`), and on the relay `network.json` and `state.json`. Files with secrets are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships, sessions and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. `invite` and `revoke` need `--relay-id` once there are several relays, and never pick one. `expose` needs the `aspire` CLI; nothing else is run, except by `register-links`, which uses the system's own registration tools (`xdg-mime`, `reg`, or `osacompile`/`plutil`/`codesign`/`lsregister`), and by `open`, which launches the browser.
 
 ## Code layout (`src/aspire-wg/`)
 
@@ -76,7 +82,7 @@ Run all tests with `go test ./...` from `src/aspire-wg/`. Each package has `_tes
 - `TestUserspaceSharingWithoutPrivileges` runs relay, server, consumer and a hostile client (`e2e/probe`) as real processes over loopback. It needs no privileges and is part of `go test ./...`.
 - The LXC lab tests are opt-in: `sudo ASPIRE_WG_LXC=1 $(command -v go) test -count=1 -v ./internal/e2e`. The test needs root for containers and bridges; `aspire-wg` in them runs as an ordinary user, and the tests check that. `TestTwoRelaysStayIsolatedOnOneInterface` sends real traffic between two relays, and is the one to run after changing who may reach what. `TestAspireTemplatePortsReachConsumerThroughRelay` installs the Aspire CLI from aspire.dev on the server, generates a template site, runs it and checks the ports reach the consumer (see its header); `TestRelayAPITakesAConsumerFromLinkToOpenPort` runs the real relay API, built from `asplund-software`, with only Keycloak stood in for (`internal/e2e/front`, see its header).
 
-Security properties (only granted ports reachable, loopback-only listeners, no privileges, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
+Security properties (only granted ports reachable, a deep link that does nothing without consent, loopback-only listeners, no privileges, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
 
 ---
 

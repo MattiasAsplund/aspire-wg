@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -71,6 +72,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	home, _ := os.UserHomeDir() // without a home, aspire is looked up on PATH
+	exe, _ := os.Executable()   // without it, register-links says so
 	env := cli.Env{
 		Dir: dir, Runner: execRunner{}, Aspire: cli.AspireCommand(runtime.GOOS, home), Out: os.Stdout, Now: time.Now, Rand: rand.Reader,
 		StartTunnel: startTunnel,
@@ -78,11 +80,15 @@ func main() {
 			return forward.NewOn(b, listen)
 		},
 		Sleep: sleep,
+		In:    os.Stdin, GOOS: runtime.GOOS, Home: home, DataHome: os.Getenv("XDG_DATA_HOME"), Exe: exe,
 		AnnouncePorts: func(ctx context.Context, url, relayID string, ports []int, r []wgconf.Resource) error {
 			return enroll.AnnouncePorts(ctx, url, relayID, ports, r...)
 		},
 	}
 	if err := cli.Run(ctx, env, os.Args[1:]); err != nil {
+		if errors.Is(err, cli.ErrReported) {
+			os.Exit(1)
+		}
 		fail(err)
 	}
 }

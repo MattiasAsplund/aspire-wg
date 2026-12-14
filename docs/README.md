@@ -242,6 +242,27 @@ aspire-wg renew --relay-api https://relay.example
 - The private key is made on the machine and never sent.
 - Removing takes effect at once, open connections included. It, and making relays and join links, is done in the relay service.
 
+### Opening join links from the browser
+
+The join page also has an **Open in aspire-wg** button. It works on a machine where this has been run once, as the user who will join:
+
+```bash
+aspire-wg register-links            # undo with: aspire-wg register-links --remove
+```
+
+That makes the user's desktop give `aspire-wg://` links to `aspire-wg open`, in a terminal window. It is a registration of the user's own, with no privileges:
+
+| System | What is written | Tools run |
+|---|---|---|
+| Linux | `~/.local/share/applications/aspire-wg.desktop` (or under `$XDG_DATA_HOME`) | `xdg-mime` |
+| Windows | `HKCU\Software\Classes\aspire-wg` | `reg` |
+| macOS | `~/Applications/aspire-wg links.app`, a script that runs the command in Terminal | `osacompile`, `plutil`, `codesign`, `lsregister` |
+
+- The registration holds the full path of the program: run it again if the program is moved.
+- A link is `aspire-wg://join?relay-api=URL#CODE`, and `open` accepts nothing else. **Any web page can make one**, so `open` shows the relay API's address and joins only after you answer `y`; it can only join as a consumer, under the machine's host name, and the relay API must be HTTPS (or on this machine). It opens the FolkID sign-in page in your browser (`xdg-open`, `open` or `rundll32 url.dll`; the page is printed as well, and the other commands only print it). It then waits for Enter, so that the window stays readable.
+- The code is then an argument of the `aspire-wg open` process, which other programs of the same user can see while it runs. It is single-purpose and of no use without a FolkID sign-in.
+- Linux needs a desktop session (it does nothing useful over SSH), and removing leaves a line in `mimeapps.list` that points at nothing. On macOS the first link makes the system ask whether "aspire-wg links" may control Terminal.
+
 ---
 
 # Setting up the server (the developer machine)
@@ -371,6 +392,8 @@ aspire-wg connect [--interval 5s]
 aspire-wg revoke [--relay-id ID] <name>
 aspire-wg activate [--relay-id ID] <name>
 aspire-wg status
+aspire-wg register-links [--remove]
+aspire-wg open aspire-wg://join?relay-api=URL#CODE
 aspire-wg --reset
 ```
 
@@ -389,6 +412,8 @@ aspire-wg --reset
 | `expose` | server | Share AppHost endpoints. |
 | `connect` | consumer | Open what is shared with this machine on `127.0.0.1`. |
 | `status` | all | Peers, handshake age, transfer counters. |
+| `register-links` | consumer | Have the user's desktop open `aspire-wg://` join links with `open`. |
+| `open` | consumer | What such a link runs: shows the relay API, asks, then joins. |
 | `--reset` | all | Delete this machine's configuration. |
 
 # Files and environment

@@ -74,6 +74,13 @@ type Env struct {
 
 	// OpenBrowser is given the sign-in page, which is also printed. nil: only printed.
 	OpenBrowser func(page string)
+
+	// In is where a person answers a question (see open). nil: nobody answers.
+	In io.Reader
+	// What register-links needs to know of this machine: its system, the
+	// user's home and data directories (XDG_DATA_HOME, may be empty) and the
+	// full path of this program.
+	GOOS, Home, DataHome, Exe string
 }
 
 const usage = `usage: aspire-wg <command>
@@ -97,6 +104,9 @@ const usage = `usage: aspire-wg <command>
   revoke [--relay-id ID] <name>      (relay)
   activate [--relay-id ID] <name>    (relay: renew a consumer's access)
   status
+  register-links [--remove]          (have this user's desktop open aspire-wg:// join links)
+  open aspire-wg://join?relay-api=URL#CODE
+                                     (what such a link runs: asks, then joins as a consumer)
   --reset                            (delete this machine's configuration)
 
 No command needs root. The configuration is in $ASPIRE_WG_DIR, by default
@@ -140,6 +150,10 @@ func Run(ctx context.Context, env Env, args []string) error {
 		return cmdConnect(ctx, env, args[1:])
 	case "status":
 		return cmdStatus(env)
+	case "open":
+		return cmdOpen(ctx, env, args[1:])
+	case "register-links":
+		return cmdRegisterLinks(env, args[1:])
 	case "up", "down":
 		return fmt.Errorf("%s: there is no network interface any more: serve, expose and connect each run the tunnel while they run", args[0])
 	}
