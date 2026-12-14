@@ -254,13 +254,14 @@ That makes the user's desktop give `aspire-wg://` links to `aspire-wg open`, in 
 
 | System | What is written | Tools run |
 |---|---|---|
-| Linux | `~/.local/share/applications/aspire-wg.desktop` (or under `$XDG_DATA_HOME`) | `xdg-mime` |
+| Linux | `~/.local/share/applications/aspire-wg.desktop` (or under `$XDG_DATA_HOME`) | `xdg-mime`, `update-desktop-database` |
 | Windows | `HKCU\Software\Classes\aspire-wg` | `reg` |
 | macOS | `~/Applications/aspire-wg links.app`, a script that runs the command in Terminal | `osacompile`, `plutil`, `codesign`, `lsregister` |
 
 - The registration holds the full path of the program: run it again if the program is moved.
 - A link is `aspire-wg://join?relay-api=URL#CODE`, and `open` accepts nothing else. **Any web page can make one**, so `open` shows the relay API's address and joins only after you answer `y`; it can only join as a consumer, under the machine's host name, and the relay API must be HTTPS (or on this machine). It opens the FolkID sign-in page in your browser (`xdg-open`, `open` or `rundll32 url.dll`; the page is printed as well, and the other commands only print it). It then waits for Enter, so that the window stays readable.
 - The code is then an argument of the `aspire-wg open` process, which other programs of the same user can see while it runs. It is single-purpose and of no use without a FolkID sign-in.
+- On Linux, a browser installed as a snap or Flatpak opens links through the desktop portal, which only offers applications in the desktop database. `register-links` updates it with `update-desktop-database` (package `desktop-file-utils`) and warns if it cannot; without it such a browser says that no installed app can open the link.
 - Linux needs a desktop session (it does nothing useful over SSH), and removing leaves a line in `mimeapps.list` that points at nothing. On macOS the first link makes the system ask whether "aspire-wg links" may control Terminal.
 
 ---

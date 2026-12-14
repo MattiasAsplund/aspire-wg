@@ -44,7 +44,11 @@ func TestRegisterLinksOnLinux(t *testing.T) {
 			t.Errorf("no %q in:\n%s", want, entry)
 		}
 	}
-	if want := [][]string{{"xdg-mime", "default", "aspire-wg.desktop", "x-scheme-handler/aspire-wg"}}; !slices.EqualFunc(r.calls, want, slices.Equal) {
+	// The default alone is not enough: browsers that open links through the
+	// desktop portal (snaps, Flatpaks) only see applications in the database.
+	apps := filepath.Join(env.Home, ".local/share/applications")
+	if want := [][]string{{"xdg-mime", "default", "aspire-wg.desktop", "x-scheme-handler/aspire-wg"},
+		{"update-desktop-database", apps}}; !slices.EqualFunc(r.calls, want, slices.Equal) {
 		t.Errorf("ran %q", r.calls)
 	}
 	if !strings.Contains(out(), "aspire-wg://") {
@@ -75,7 +79,9 @@ func TestRegisterLinksRemovesOnLinux(t *testing.T) {
 	for range 2 { // removing what is not there is not an error
 		mustRun(t, env, "register-links", "--remove")
 	}
-	if exists(filepath.Join(env.Home, ".local/share/applications/aspire-wg.desktop")) || len(r.calls) != 0 {
+	apps := filepath.Join(env.Home, ".local/share/applications")
+	// Once: the second time there is nothing to take out of the database.
+	if want := [][]string{{"update-desktop-database", apps}}; exists(filepath.Join(apps, "aspire-wg.desktop")) || !slices.EqualFunc(r.calls, want, slices.Equal) {
 		t.Errorf("still registered, or ran %q", r.calls)
 	}
 	if !strings.Contains(out(), "no longer") {
@@ -179,5 +185,19 @@ func TestRegisterLinksOnMacOS(t *testing.T) {
 	r.fail = "codesign"
 	if _, err := run(t, env, "register-links"); err == nil {
 		t.Error("a failing tool went unnoticed")
+	}
+}
+
+// Without desktop-file-utils the default is still set, which is enough for
+// some browsers: say what is missing instead of failing.
+func TestRegisterLinksOnLinuxSaysWhenTheDatabaseCannotBeUpdated(t *testing.T) {
+	env, r, _ := linkEnv(t, "linux", "/usr/local/bin/aspire-wg")
+	r.fail = "update-desktop-database"
+	out := mustRun(t, env, "register-links")
+	if !strings.Contains(out, "warning") || !strings.Contains(out, "desktop-file-utils") {
+		t.Errorf("output:\n%s", out)
+	}
+	if !exists(filepath.Join(env.Home, ".local/share/applications/aspire-wg.desktop")) {
+		t.Error("not registered")
 	}
 }

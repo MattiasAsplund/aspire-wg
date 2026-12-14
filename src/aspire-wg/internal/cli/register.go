@@ -69,9 +69,13 @@ func (e Env) registerLinux(remove bool) error {
 	}
 	entry := filepath.Join(data, "applications", desktopEntry)
 	if remove {
-		if err := os.Remove(entry); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(entry); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
+		e.updateDesktopDatabase(filepath.Dir(entry))
 		return nil
 	}
 	if strings.ContainsAny(e.Exe, "\r\n") {
@@ -85,8 +89,22 @@ func (e Env) registerLinux(remove bool) error {
 	if err := os.WriteFile(entry, []byte(text), 0o644); err != nil {
 		return err
 	}
-	_, err := e.Runner.Run("", "xdg-mime", "default", desktopEntry, linkMime)
-	return err
+	if _, err := e.Runner.Run("", "xdg-mime", "default", desktopEntry, linkMime); err != nil {
+		return err
+	}
+	e.updateDesktopDatabase(filepath.Dir(entry))
+	return nil
+}
+
+// updateDesktopDatabase lists the entries of dir by what they open. A browser
+// that opens links through the desktop portal (a snap, a Flatpak) is offered
+// only applications found there: the default set with xdg-mime is not enough,
+// and the portal says that no application can open the link.
+func (e Env) updateDesktopDatabase(dir string) {
+	if _, err := e.Runner.Run("", "update-desktop-database", dir); err != nil {
+		fmt.Fprintf(e.Out, "warning: could not update the application database (%v).\n"+
+			"Some browsers will find no application for the link: install desktop-file-utils and run this again.\n", err)
+	}
 }
 
 const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
