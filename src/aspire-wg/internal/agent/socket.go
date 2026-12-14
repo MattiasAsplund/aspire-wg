@@ -12,7 +12,8 @@ import (
 	"syscall"
 )
 
-// Listen opens the agent's socket at path for the user uid only. It replaces a
+// Listen opens the agent's socket at path for the user uid only. That user
+// must be able to reach the directory. It replaces a
 // socket left behind by an earlier run, and nothing else.
 func Listen(path string, uid int) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -40,7 +41,11 @@ func Listen(path string, uid int) (net.Listener, error) {
 	// Connecting needs write permission: give it to that user alone.
 	err = os.Chmod(path, 0o600)
 	if err == nil && uid != os.Getuid() {
-		err = os.Chown(path, uid, -1)
+		// Only root may give a file away. Otherwise let anyone open the
+		// socket: who is served is decided below, by what the kernel says.
+		if err = os.Chown(path, uid, -1); errors.Is(err, fs.ErrPermission) {
+			err = os.Chmod(path, 0o666)
+		}
 	}
 	if err != nil {
 		l.Close()

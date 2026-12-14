@@ -123,31 +123,26 @@ func TestJoinByLinkMakesAConsumer(t *testing.T) {
 		if strings.Contains(strings.Join(f.calls, " "), key) || strings.Contains(out(), key) {
 			t.Error("the private key left the machine")
 		}
-		if exists(env.path("vpn-address")) {
-			t.Error("a consumer publishes nothing")
-		}
-		if !strings.Contains(out(), "aspire-wg up") || !strings.Contains(out(), "r-joined") {
+		if !strings.Contains(out(), "aspire-wg connect") || !strings.Contains(out(), "r-joined") {
 			t.Errorf("output:\n%s", out())
 		}
-		for _, c := range r.calls {
-			if c.name != "wg" {
-				t.Errorf("ran %v", c)
-			}
+		if len(r.calls) != 0 {
+			t.Errorf("ran %v", r.calls)
 		}
 	}
 }
 
 func TestJoinOwnRelayAsServerAndThenAnother(t *testing.T) {
 	f := newFakeRelayAPI(t)
-	env, r, out := relayEnv(t)
+	env, _, out := relayEnv(t)
 	if err := runCLI(env, "join", "--relay-api", f.url, "--relay", "r-own", "--mode", "server", "--name", "dev"); err != nil {
 		t.Fatal(err)
 	}
-	if read(t, env.path("vpn-address")) != "10.88.0.3/24\n" || !strings.Contains(f.calls[0], `"role":"server"`) {
-		t.Errorf("%q %q", read(t, env.path("vpn-address")), f.calls)
+	if !strings.Contains(f.calls[0], `"role":"server"`) || !strings.Contains(out(), "aspire-wg expose") {
+		t.Errorf("%q\n%s", f.calls, out())
 	}
 	conf, key := read(t, env.path("wg0.conf")), f.calls[0][strings.Index(f.calls[0], `"public_key"`):]
-	made := len(r.calls)
+	private := read(t, env.path("private.key"))
 	// A second relay: the same key, and the tunnel is left alone.
 	if err := runCLI(env, "join", "CODE", "--relay-api", f.url, "--name", "dev"); err != nil {
 		t.Fatal(err)
@@ -156,10 +151,8 @@ func TestJoinOwnRelayAsServerAndThenAnother(t *testing.T) {
 	if read(t, env.path("wg0.conf")) != conf || !strings.HasSuffix(last, strings.Replace(key, "server", "consumer", 1)) {
 		t.Errorf("%q / %q", last, key)
 	}
-	for _, c := range r.calls[made:] {
-		if c.args[0] == "genkey" {
-			t.Error("made a new key")
-		}
+	if read(t, env.path("private.key")) != private {
+		t.Error("made a new key")
 	}
 	if !strings.Contains(out(), "tunnel is unchanged") {
 		t.Errorf("output:\n%s", out())
@@ -232,7 +225,7 @@ func TestJoinWritesNothingWhenTheAnswerIsNotWhatWasAsked(t *testing.T) {
 	if err := runCLI(env, "join", "CODE", "--relay-api", f.url, "--name", "laptop"); err == nil {
 		t.Fatal("accepted")
 	}
-	if exists(env.path("wg0.conf")) || exists(env.path("vpn-address")) {
+	if exists(env.path("wg0.conf")) || exists(env.path("private.key")) {
 		t.Error("wrote configuration")
 	}
 }

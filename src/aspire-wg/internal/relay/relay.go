@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -55,6 +56,8 @@ type membership struct {
 	Role    wgconf.Role `json:"role"`
 	Name    string      `json:"name"`
 	Ports   []int       `json:"ports,omitempty"` // announced by a server (AutoPorts mode)
+	// Resources is what the server says it runs, for display only.
+	Resources []wgconf.Resource `json:"resources,omitempty"`
 }
 
 type state struct {
@@ -68,6 +71,7 @@ type state struct {
 	Devices      []device     `json:"devices"`
 	Memberships  []membership `json:"memberships"`
 	Invites      []invite     `json:"invites"`
+	Sessions     []session    `json:"sessions,omitempty"`
 }
 
 type Store struct {
@@ -271,7 +275,13 @@ const maxPorts = 256
 // a server in exactly one relay. It reports whether the stored list changed.
 // Only servers can announce; anything else is ErrNotFound.
 func (s *Store) SetPorts(addr netip.Addr, relayID string, ports []int) (bool, error) {
-	if len(ports) > maxPorts {
+	return s.SetShared(addr, relayID, ports, nil)
+}
+
+// SetShared is SetPorts with what the server says about its resources, which
+// consumers are shown. It grants nothing.
+func (s *Store) SetShared(addr netip.Addr, relayID string, ports []int, resources []wgconf.Resource) (bool, error) {
+	if len(ports) > maxPorts || !wgconf.ValidResources(resources) {
 		return false, ErrInvalidPorts
 	}
 	clean := slices.Clone(ports)
@@ -297,9 +307,12 @@ func (s *Store) SetPorts(addr netip.Addr, relayID string, ports []int) (bool, er
 	if err != nil {
 		return false, err
 	}
-	if slices.Equal(s.st.Memberships[i].Ports, clean) {
+	if len(resources) == 0 {
+		resources = nil
+	}
+	if slices.Equal(s.st.Memberships[i].Ports, clean) && reflect.DeepEqual(s.st.Memberships[i].Resources, resources) {
 		return false, nil
 	}
-	s.st.Memberships[i].Ports = clean
+	s.st.Memberships[i].Ports, s.st.Memberships[i].Resources = clean, resources
 	return true, s.save()
 }

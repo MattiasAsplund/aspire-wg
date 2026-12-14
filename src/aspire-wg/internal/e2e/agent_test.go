@@ -32,7 +32,7 @@ type agentDevice struct {
 }
 
 // agentCall makes one request to the agent from inside the relay, as uid.
-func (l *twoRelayLab) agentCall(uid int, method, path, body string) (int, string, error) {
+func (l *vpnLab) agentCall(uid int, method, path, body string) (int, string, error) {
 	out, err := l.lab.Exec("relay", "sh", "-ec", fmt.Sprintf(
 		"setpriv --reuid=%d --regid=%d --clear-groups curl -sS --max-time 10 --unix-socket %s -X %s -d '%s' -w '\\n%%{http_code}' 'http://agent%s'",
 		uid, uid, agentSocket, method, body, path))
@@ -45,7 +45,7 @@ func (l *twoRelayLab) agentCall(uid int, method, path, body string) (int, string
 }
 
 // agent calls as the service and requires the status.
-func (l *twoRelayLab) agent(status int, method, path, body string) string {
+func (l *vpnLab) agent(status int, method, path, body string) string {
 	l.t.Helper()
 	code, out, err := l.agentCall(serviceUID, method, path, body)
 	if err != nil || code != status {
@@ -54,7 +54,7 @@ func (l *twoRelayLab) agent(status int, method, path, body string) string {
 	return out
 }
 
-func (l *twoRelayLab) devices(relayID string) map[string]agentDevice {
+func (l *vpnLab) devices(relayID string) map[string]agentDevice {
 	l.t.Helper()
 	var doc struct {
 		Devices []agentDevice `json:"devices"`
@@ -73,8 +73,6 @@ func TestAgentEnrolsAndRenewsForOneUserOnly(t *testing.T) {
 	requireLab(t)
 	h := lxctest.ExecRunner{}
 	lab := &lxctest.Lab{R: h, Dir: lxcDir, Base: rootfs(t, h)}
-	h.Run("", "modprobe", "wireguard")
-	h.Run("", "modprobe", "nf_tables")
 	aspirewg, healthd := build(t, h, "./cmd/aspire-wg"), build(t, h, "./internal/e2e/healthd")
 
 	t.Cleanup(func() {
@@ -87,6 +85,7 @@ func TestAgentEnrolsAndRenewsForOneUserOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	l := newVPNLab(t, lab)
 	for _, s := range []lxctest.Spec{
 		{Name: "relay", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.relay + "/24"}, {Bridge: netB.bridge, Address: netB.relay + "/24"}}},
 		{Name: "server", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.server + "/24"}}},
@@ -95,32 +94,21 @@ func TestAgentEnrolsAndRenewsForOneUserOnly(t *testing.T) {
 		if err := lab.AddContainer(s); err != nil {
 			t.Fatal(err)
 		}
-		for path, bin := range map[string][]byte{"/usr/local/bin/aspire-wg": aspirewg, "/usr/local/bin/healthd": healthd} {
-			if err := lab.Put(s.Name, path, bin, 0o755); err != nil {
-				t.Fatal(err)
-			}
-		}
+		l.install(s.Name, aspirewg)
+		l.put(s.Name, "/usr/local/bin/healthd", healthd, 0o755)
 	}
 	lab.Put("server", "/usr/local/bin/aspire", []byte("#!/bin/sh\ncat /etc/apphost.json\n"), 0o755)
 	lab.Put("server", "/etc/apphost.json", describeJSON(5000), 0o644)
-	l := &twoRelayLab{t: t, lab: lab, vpn: map[string]string{}}
-	t.Cleanup(func() {
-		if !t.Failed() {
-			return
-		}
-		for _, m := range []string{"relay", "server", "consumer"} {
-			out, _ := lab.Exec(m, "sh", "-c", "cat /var/log/*.log; wg show; nft list ruleset 2>&1")
-			t.Logf("--- %s\n%s", m, out)
-		}
-	})
+	l.logsOnFailure("relay", "server", "consumer")
 
 	l.sh("relay", "ip addr add "+relayVIP+"/32 dev lo")
 	l.sh("server", "ip route add "+relayVIP+"/32 via "+netA.relay)
 	l.sh("consumer", "ip route add "+relayVIP+"/32 via "+netB.relay)
-	l.sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP)
-	l.sh("relay", "aspire-wg up")
-	l.background("relay", "serve", "exec aspire-wg serve")
-	l.background("relay", "agent", "exec aspire-wg agent --allow-user "+strconv.Itoa(serviceUID))
+	l.startRelay()
+	// The service's user must be able to reach the socket, which an ordinary
+	// user cannot give to it: the agent asks the kernel who is calling.
+	l.sh("relay", "mkdir -p /run/aspire-wg && chown 1000:1000 /run/aspire-wg && chmod 755 /run/aspire-wg")
+	l.background("relay", "agent", "exec aspire-wg agent --socket "+agentSocket+" --allow-user "+strconv.Itoa(serviceUID))
 	eventually(t, "the agent's socket", 15*time.Second, func() error {
 		code, _, err := l.agentCall(serviceUID, "GET", "/v1/relays", "")
 		if err == nil && code != 200 {
@@ -166,14 +154,14 @@ func TestAgentEnrolsAndRenewsForOneUserOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		conf := wgconf.RenderClient(private, e.Address, wgconf.Network{Subnet: netip.MustParsePrefix(e.Subnet), Endpoint: e.Endpoint, RelayKey: e.RelayPublicKey})
-		lab.Put(machine, "/etc/aspire-wg/wg0.conf", []byte(conf), 0o600)
-		lab.Put(machine, "/etc/aspire-wg/vpn-address", []byte(e.Address.String()+"/24\n"), 0o644)
-		l.sh(machine, "aspire-wg up")
+		l.sh(machine, "mkdir -p "+userDir)
+		l.put(machine, userDir+"/wg0.conf", []byte(conf), 0o600)
+		l.put(machine, userDir+"/private.key", []byte(private+"\n"), 0o600)
+		l.sh(machine, "chown -R 1000:1000 "+userHome)
 		l.vpn[machine] = e.Address.String()
 	}
 	enrol("server", "dev", wgconf.RoleServer)
 	enrol("consumer", "biz", wgconf.RoleConsumer)
-	server := l.vpn["server"]
 	l.background("server", "web", "exec healthd -listen 127.0.0.1:5000 -name web")
 	l.background("server", "expose", "exec aspire-wg expose --interval 1s")
 	eventually(t, "the announced port", 30*time.Second, func() error {
@@ -182,25 +170,27 @@ func TestAgentEnrolsAndRenewsForOneUserOnly(t *testing.T) {
 		}
 		return nil
 	})
-	l.sh("consumer", "ping -c1 -W3 10.213.0.1") // the tunnel is up
+	l.connect("consumer")
+	l.local("consumer", "dev", 5000) // the tunnel is up
+	l.unprivileged("relay", "server", "consumer")
 
 	// Enrolling gives no access by itself.
-	l.refused("consumer", server, 5000)
+	l.refused("consumer", "dev", 5000)
 	renew := fmt.Sprintf(`{"public_key":"%s"}`, keys["consumer"])
 	l.agent(204, "PUT", "/v1/sessions", renew)
-	l.reaches("consumer", server, 5000, "web")
+	l.reaches("consumer", "dev", 5000, "web")
 	if left := l.devices(relayID)["biz"].SessionSeconds; left < 3500 {
 		t.Errorf("session left: %ds", left)
 	}
 
 	// Ended as the timeout would end it, then renewed.
-	l.sh("relay", "nft delete element inet aspire_wg session { "+l.vpn["consumer"]+" }")
-	l.refused("consumer", server, 5000)
+	l.setSession(l.vpn["consumer"], 0)
+	l.refused("consumer", "dev", 5000)
 	if left := l.devices(relayID)["biz"].SessionSeconds; left != 0 {
 		t.Errorf("session left: %ds", left)
 	}
 	l.agent(204, "PUT", "/v1/sessions", renew)
-	l.reaches("consumer", server, 5000, "web")
+	l.reaches("consumer", "dev", 5000, "web")
 
 	// Removing the device ends its access, and whoever gets its address next
 	// does not inherit the session.
@@ -208,7 +198,7 @@ func TestAgentEnrolsAndRenewsForOneUserOnly(t *testing.T) {
 	for range 2 {
 		l.agent(204, "DELETE", "/v1/relays/"+relayID+"/devices", renew)
 	}
-	l.refused("consumer", server, 5000)
+	l.refused("consumer", "dev", 5000)
 	l.agent(200, "PUT", "/v1/relays/"+relayID+"/devices", fmt.Sprintf(`{"public_key":"%s","name":"next","role":"consumer"}`, l.sh("consumer", "wg genkey | wg pubkey")))
 	if next := l.devices(relayID)["next"]; next.Address != old || next.SessionSeconds != 0 {
 		t.Errorf("want the freed address %s without a session, got %+v", old, next)

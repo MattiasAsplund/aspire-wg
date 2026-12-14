@@ -1,5 +1,5 @@
-// Package wgconf generates WireGuard configuration for the three aspire-wg
-// modes. It is pure: it takes a description of the network and returns text.
+// Package wgconf describes the VPN: addresses, the client's configuration file
+// and who may reach what (see Access). It is pure.
 package wgconf
 
 import (
@@ -7,18 +7,15 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 )
 
 const (
-	// Interface is the name of the WireGuard interface.
+	// Interface names the client's configuration file, which has the format of
+	// a WireGuard interface's.
 	Interface = "wg0"
-	// DefaultEnrolPort is the TCP port of the enrolment and announce endpoint.
+	// DefaultEnrolPort is the TCP port of the relay, outside and inside the VPN.
 	DefaultEnrolPort = 51821
-	// sessionTimeout is how long a consumer keeps its access without using it,
-	// in nft's notation.
-	sessionTimeout = "1h"
 )
 
 type Role string
@@ -34,7 +31,6 @@ type Network struct {
 	Endpoint   string // relay host:port as seen by clients
 	ListenPort int    // relay UDP port
 	RelayKey   string // relay public key
-	EnrolPort  int    `json:",omitempty"` // TCP port of `serve`; 0 = DefaultEnrolPort
 }
 
 type Peer struct {
@@ -42,7 +38,9 @@ type Peer struct {
 	Role      Role
 	PublicKey string
 	Address   netip.Addr
-	Ports     []int `json:",omitempty"` // announced by a server (AutoPorts mode)
+	Ports     []int `json:",omitempty"` // announced by a server
+	// Resources is what the server says it runs, for display only.
+	Resources []Resource `json:",omitempty"`
 }
 
 // RelayAddr is the relay's address: the first host address in the subnet.
@@ -70,89 +68,6 @@ func RenderClient(privateKey string, addr netip.Addr, n Network) string {
 	fmt.Fprintf(&b, "[Peer]\nPublicKey = %s\nEndpoint = %s\nAllowedIPs = %s\nPersistentKeepalive = 25\n",
 		n.RelayKey, n.Endpoint, n.Subnet.Masked())
 	return b.String()
-}
-
-// ForwardingHook is the line of a relay's config that enables IP forwarding.
-const ForwardingHook = "PostUp = sysctl -w net.ipv4.ip_forward=1\n"
-
-// RenderRelay returns the relay's wg-quick config: one peer per device, and the
-// firewall for members loaded before the interface exists. The firewall is
-// inline, not a file: Ubuntu's AppArmor profile lets nft under wg-quick talk to
-// the kernel but not read files.
-func RenderRelay(privateKey string, n Network, members []Member) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "[Interface]\nPrivateKey = %s\nAddress = %s/%d\nListenPort = %d\n",
-		privateKey, RelayAddr(n.Subnet), n.Subnet.Bits(), n.ListenPort)
-	for _, statement := range firewall(n, members) {
-		fmt.Fprintf(&b, "PreUp = nft '%s'\n", statement)
-	}
-	b.WriteString(ForwardingHook)
-	b.WriteString("PostDown = nft delete table inet aspire_wg\n")
-	seen := map[netip.Addr]bool{}
-	for _, m := range members {
-		if seen[m.Address] {
-			continue
-		}
-		seen[m.Address] = true
-		fmt.Fprintf(&b, "\n[Peer]\n# %s (%s)\nPublicKey = %s\nAllowedIPs = %s/32\n", m.Name, m.Role, m.PublicKey, m.Address)
-	}
-	return b.String()
-}
-
-// FirewallScript returns an `nft -f` script that atomically makes the aspire_wg
-// table allow exactly what Access(members) grants.
-func FirewallScript(n Network, members []Member) string {
-	return strings.Join(firewall(n, members), "\n") + "\n"
-}
-
-// grantsPerStatement keeps each nft command line well below the system's limit.
-const grantsPerStatement = 500
-
-// firewall returns the nft statements, one per line, that bring the table up to
-// date from any earlier state. It flushes and refills rather than recreating the
-// table, so that other sets in it survive.
-//
-// Only traffic on the VPN interface is restricted. Between peers, packets pass
-// only for a grant and while the consumer has a session, replies included, so
-// withdrawing either also stops open connections. Every packet from a consumer
-// renews its session. The session set is declared but never flushed or filled
-// here. Peers may reach nothing on the relay itself but enrolment.
-func firewall(n Network, members []Member) []string {
-	enrol := n.EnrolPort
-	if enrol == 0 {
-		enrol = DefaultEnrolPort
-	}
-	const table = "inet aspire_wg"
-	out := []string{
-		"table " + table + " { set access { type ipv4_addr . ipv4_addr . inet_service; }; " +
-			"set session { type ipv4_addr; flags dynamic, timeout; timeout " + sessionTimeout + "; }; " +
-			"chain forward { type filter hook forward priority 0; policy accept; }; chain peers { }; " +
-			"chain input { type filter hook input priority 0; policy accept; }; }",
-		"flush chain " + table + " forward",
-		"flush chain " + table + " peers",
-		"flush chain " + table + " input",
-		"flush set " + table + " access",
-	}
-	rule := func(chain, rule string) { out = append(out, "add rule "+table+" "+chain+" "+rule) }
-	on := func(dir string) string { return dir + ` "` + Interface + `"` }
-	rule("forward", on("iifname")+" "+on("oifname")+" jump peers")
-	rule("forward", on("iifname")+" drop")
-	rule("forward", on("oifname")+" drop")
-	rule("peers", "ip saddr . ip daddr . tcp dport @access ip saddr @session update @session { ip saddr timeout "+sessionTimeout+" } accept")
-	rule("peers", "ip daddr . ip saddr . tcp sport @access ip daddr @session ct state established accept")
-	rule("peers", "drop")
-	rule("input", on("iifname")+" ct state established,related accept")
-	rule("input", on("iifname")+" tcp dport "+strconv.Itoa(enrol)+" accept")
-	rule("input", on("iifname")+" icmp type echo-request accept")
-	rule("input", on("iifname")+" drop")
-	for grants := range slices.Chunk(Access(members), grantsPerStatement) {
-		elements := make([]string, len(grants))
-		for i, g := range grants {
-			elements[i] = fmt.Sprintf("%s . %s . %d", g.Consumer, g.Server, g.Port)
-		}
-		out = append(out, "add element "+table+" access { "+strings.Join(elements, ", ")+" }")
-	}
-	return out
 }
 
 // ParseAddress returns the interface address from a wg-quick config.
@@ -185,7 +100,12 @@ func ParsePrefix(conf string) (netip.Prefix, error) {
 }
 
 // ParseRelayKey returns the relay's public key from a client config.
-func ParseRelayKey(conf string) (string, error) {
+func ParseRelayKey(conf string) (string, error) { return peerValue(conf, "PublicKey") }
+
+// ParseEndpoint returns the relay's host:port from a client config.
+func ParseEndpoint(conf string) (string, error) { return peerValue(conf, "Endpoint") }
+
+func peerValue(conf, key string) (string, error) {
 	inPeer := false
 	for _, line := range strings.Split(conf, "\n") {
 		line = strings.TrimSpace(line)
@@ -194,10 +114,10 @@ func ParseRelayKey(conf string) (string, error) {
 			inPeer = strings.EqualFold(line, "[Peer]")
 		case inPeer:
 			k, v, ok := strings.Cut(line, "=")
-			if ok && strings.TrimSpace(k) == "PublicKey" && strings.TrimSpace(v) != "" {
+			if ok && strings.TrimSpace(k) == key && strings.TrimSpace(v) != "" {
 				return strings.TrimSpace(v), nil
 			}
 		}
 	}
-	return "", errors.New("wgconf: no PublicKey in [Peer]")
+	return "", fmt.Errorf("wgconf: no %s in [Peer]", key)
 }

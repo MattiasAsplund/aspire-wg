@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"slices"
-	"strings"
 
 	"aspirewg/internal/relay"
 )
@@ -24,27 +22,23 @@ func cmdReset(env Env, args []string) error {
 	// Fail before touching the tunnel if we could not delete the files anyway.
 	probe, err := os.CreateTemp(env.Dir, ".reset-*")
 	if err != nil {
-		return fmt.Errorf("--reset: cannot change %s (run with sudo?): %w", env.Dir, err)
+		return fmt.Errorf("--reset: cannot change %s (is it yours?): %w", env.Dir, err)
 	}
 	probe.Close()
 	if err := os.Remove(probe.Name()); err != nil {
 		return err
 	}
 
-	// Once wg0.conf is gone `down` cannot work, so take the tunnel down first.
-	conf := env.path(iface + ".conf")
-	if env.WireGuardDir != "" {
-		if err := env.removeInstalled(); err != nil {
-			return err
-		}
-	} else if exists(conf) {
-		if err := env.takeDown(conf); err != nil {
-			return err
-		}
+	// Taking the lock shows that no tunnel is running on this configuration.
+	release, err := env.claimTunnel()
+	if err != nil {
+		return fmt.Errorf("--reset: %w", err)
 	}
+	release()
 
-	files := []string{"state.json.lock"}
-	for _, f := range []string{"private.key", iface + ".conf", "network.json", "state.json", "state.json" + relay.BackupSuffix, publicAddressFile} {
+	// vpn-address was written by versions that needed root.
+	files := []string{"state.json.lock", tunnelLock}
+	for _, f := range []string{"private.key", iface + ".conf", "network.json", "state.json", "state.json" + relay.BackupSuffix, "vpn-address", statusFile} {
 		files = append(files, f, f+".tmp")
 	}
 	for _, f := range files {
@@ -66,34 +60,4 @@ func cmdReset(env Env, args []string) error {
 	}
 	fmt.Fprintf(env.Out, "configuration removed, including %s\n", env.Dir)
 	return nil
-}
-
-// takeDown brings the tunnel described by conf down, if it is up.
-func (e Env) takeDown(conf string) error {
-	// On macOS the interface is called utunN, and a user without root sees no
-	// interfaces at all. Ask wg-quick, which looks it up as root.
-	mac := e.GOOS == "darwin"
-	if !mac {
-		up, err := e.interfaceUp()
-		if err != nil || !up {
-			return err
-		}
-	}
-	_, err := e.Runner.Run("", "wg-quick", "down", conf)
-	if err != nil && !(mac && strings.Contains(err.Error(), "is not a WireGuard interface")) {
-		if sudoDenied(err) || e.configDenied(err) {
-			return fmt.Errorf("--reset: could not take the tunnel down: %w\nthen run --reset again", e.explainTunnel("down", err))
-		}
-		return fmt.Errorf("--reset: could not take the tunnel down: %w", err)
-	}
-	return nil
-}
-
-// interfaceUp asks which interfaces are up, which on Linux needs no root.
-func (e Env) interfaceUp() (bool, error) {
-	up, err := e.Runner.Run("", "wg", "show", "interfaces")
-	if err != nil {
-		return false, fmt.Errorf("--reset: cannot tell whether the tunnel is up: %w", err)
-	}
-	return slices.Contains(strings.Fields(up), iface), nil
 }

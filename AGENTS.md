@@ -2,33 +2,37 @@
 
 # What is this?
 
-`aspire-wg` is a single Go command-line tool (module `aspirewg`, source in `src/aspire-wg/`) that lets other machines reach the web endpoints of a locally running [.NET Aspire](https://aspire.dev) AppHost over a private WireGuard VPN. Aspire binds its endpoints to loopback (`127.0.0.1`/`::1`) only, so a development environment on one machine cannot normally be opened from another. `aspire-wg` solves that without exposing anything to the public network.
+`aspire-wg` is a single Go command-line tool (module `aspirewg`, source in `src/aspire-wg/`) that lets other machines reach the web endpoints of a locally running [.NET Aspire](https://aspire.dev) AppHost over a private WireGuard VPN, without root on any of them. Aspire binds its endpoints to loopback (`127.0.0.1`/`::1`) only, so a development environment on one machine cannot normally be opened from another. `aspire-wg` solves that without exposing anything to the public network.
 
 ## Architecture
 
-Three kinds of machine take part in one VPN (default subnet `10.213.0.0/24`, interface `wg0`):
+**Nothing needs root.** WireGuard runs inside the process (`golang.zx2c4.com/wireguard` with a userspace TCP/IP stack): no interface, route, firewall rule or external tool. The VPN carries port mappings only. Do not add anything that needs privileges, a TUN device or packet forwarding.
 
-- **Relay ("intermediate")**: a publicly reachable host that runs WireGuard as the hub. It holds the peer list, hands out addresses (the relay itself takes the first host address), and enforces an `nft` firewall: between peers, **consumers may reach only the ports that servers in the same relay announced, and only while they have a session**; on the relay host, peers reach only the enrolment port and ping. Traffic not using `wg0` is not filtered.
-- **Server**: the machine running the Aspire AppHost. It joins the VPN and runs `expose`, which publishes the AppHost's loopback HTTP(S) endpoints on its VPN address.
-- **Consumer**: a machine (for example a tester's or a colleague's) that joins the VPN to open those endpoints.
+Three kinds of machine take part (default subnet `10.213.0.0/24`, addresses that exist only inside the processes):
+
+- **Relay ("intermediate")**: a publicly reachable host running `serve`, the hub. It holds the peer list, hands out addresses (it takes the first host address), and is the only path between peers: a consumer asks it with `CONNECT <server address>:<port>`, and it connects only if that is exactly a grant of a consumer with a live session.
+- **Server**: the machine running the Aspire AppHost. `expose` accepts connections from the relay's address only and forwards them to the AppHost's loopback ports.
+- **Consumer**: `connect` opens a port on `127.0.0.1` for each grant (`GET /v1/mappings`).
+
+A tunnel exists only while `serve`, `expose` or `connect` runs, one per configuration directory (`tunnel.lock`).
 
 ### Enrolment
 
-The relay admin creates a single-use, time-limited invite token for a role (`invite --role server|consumer`; tokens are stored only as SHA-256 hashes). A new machine runs `join <token> --relay URL --name NAME`, generates its own key pair locally (the private key never leaves the machine), and sends only its public key to the relay's plain-HTTP enrolment endpoint (`serve`, port 51821, `POST /v1/join`). The relay registers the peer, reloads WireGuard without dropping tunnels, and returns the address, subnet and endpoint. `--relay-key` pins the relay's public key and `--mode` pins the expected role, so a client refuses a mismatching relay or invite. On its first join a machine also refuses a VPN subnet that overlaps one of its own networks (`cli/local_networks.go`). `revoke <name>` removes a peer.
+The relay admin creates a single-use, time-limited invite token for a role (`invite --role server|consumer`; tokens are stored only as SHA-256 hashes). A new machine runs `join <token> --relay URL --name NAME`, generates its own key pair locally (the private key never leaves the machine), and sends only its public key to the relay's plain-HTTP enrolment endpoint (port 51821, `POST /v1/join`, the only thing the public port offers). `--relay-key` pins the relay's public key and `--mode` pins the expected role, so a client refuses a mismatching relay or invite. `revoke <name>` removes a member.
 
-`/v1/join` is for new devices; its response names the joined relay (`relay_id`). An enrolled device joins a further relay with `POST /v1/memberships` (`token`, `name`), accepted only over the VPN: the relay identifies the device by its source address, so knowing a public key is not enough to add a machine to a relay. On an enrolled machine `join` does this through the tunnel; an optional `role` makes the relay refuse an invite for another role.
+`/v1/join` is for new devices; its response names the joined relay (`relay_id`). An enrolled device joins a further relay with `POST /v1/memberships` (`token`, `name`), accepted only inside the tunnel: the relay identifies the device by its source address, which WireGuard ties to its key, so knowing a public key is not enough to add a machine to a relay. On an enrolled machine `join` does this through a tunnel of its own, so `expose`/`connect` must be stopped; an optional `role` makes the relay refuse an invite for another role.
 
 ### Announced ports
 
-Aspire picks its endpoint ports at random on every run, so there is no static port list. The relay opens nothing by default; `expose` announces the ports it actually forwards (`POST /v1/ports` to the relay's VPN address, only when the set changes, retried on failure, cleared on exit). `relay_id` names the relay the ports are for; it may be left out only if the device is a server in exactly one (409 otherwise), and a relay the device does not serve is refused like an unknown one (403). `expose --relay-id` sends it. The relay identifies the server by its WireGuard source address, accepts the call only on its own VPN address, stores the ports per server and relay and re-applies the firewall.
+Aspire picks its endpoint ports at random on every run, so there is no static port list. The relay opens nothing by default; `expose` announces the ports it actually forwards (`POST /v1/ports` in the tunnel, only when the set changes, retried on failure, cleared on exit). `relay_id` names the relay the ports are for; it may be left out only if the device is a server in exactly one (409 otherwise), and a relay the device does not serve is refused like an unknown one (403). `expose --relay-id` sends it, and `--share ID=APPHOST` shares one AppHost in each of several relays.
 
 ### Applying state
 
-`wgconf.Access` turns memberships into allowed (consumer, server, port) combinations, which live in the nft set `access`; replies are checked against it too, so removing one stops open connections. Consumers also need a live entry in the set `session` (1 h, renewed by their packets; replies need it too). Reloads never flush or fill that set; only a consumer join and `aspire-wg activate` (relay host only) add to it, via `wgconf.SessionScript`. `cli.Reload` holds the state lock while it writes `wg0.conf` (the firewall as inline `PreUp` commands), applies the firewall and then syncs WireGuard. On any failure it withdraws all grants. `serve` reconciles at start and every 30 s.
+`wgconf.Access` turns memberships into allowed (consumer, server, port) combinations. The gateway reads the state for every request, and every second `serve` sets the tunnel's peers from it, cuts open connections that are no longer allowed (all of them if the state cannot be read) and writes `status`. A removed device stays a peer for one more round, so that it can be told its connections are closed. Consumers also need a live session (1 h, stored in `state.json`, renewed by use, never revived by it); only a consumer join, `activate`, the agent and the relay API start one.
 
 ### Exposing the AppHost
 
-`expose` polls `aspire describe --format Json` (default every 5 s) and forwards each running resource's `http`/`https` URL on a loopback host to the same port on the VPN address. Forwards follow the AppHost: they are opened and closed as endpoints appear and disappear, and a failed poll keeps the current forwards. Safeguards: it never listens on a wildcard address, always targets `127.0.0.1`, and keeps only resource name, scheme and port from the describe output, never URLs, tokens or environment variables.
+`expose` polls `aspire describe --format Json` (default every 5 s) and forwards each running resource's `http`/`https` URL on a loopback host, on the same port number inside the tunnel. Forwards follow the AppHost, and a failed poll keeps the current ones. Safeguards: it listens on no interface of the machine, serves only the relay, always targets `127.0.0.1`, and keeps only resource name, type and state, and each endpoint's scheme and port, from the describe output, never URLs, tokens or environment variables. It announces these with the ports; the relay lists them to consumers, and `connect` shows them as a table with links. They are for display only (access follows the ports), and control characters are stripped, as they are printed on another machine. `connect` listens on `127.0.0.1` only.
 
 ## Commands
 
@@ -43,27 +47,36 @@ aspire-wg renew --relay-api URL
 aspire-wg join LINK-OR-CODE --relay-api URL [--name NAME]
 aspire-wg join --relay-api URL --relay ID --mode server|consumer [--name NAME]
 aspire-wg join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
-aspire-wg expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR] [--relay URL]
+aspire-wg expose [--relay-id ID] [--apphost PATH] [--share ID=APPHOST]... [--interval 5s] [--relay URL]
+aspire-wg connect [--interval 5s]
 aspire-wg revoke [--relay-id ID] <name>
 aspire-wg activate [--relay-id ID] <name>
-aspire-wg up | down | status
+aspire-wg status
 ```
 
-State and keys live in `/etc/aspire-wg` (override with `ASPIRE_WG_DIR`): `private.key`, `wg0.conf`, and on the relay `network.json` and `state.json`. Files are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. `invite` and `revoke` need `--relay-id` once there are several relays, and never pick one. `up`, `down` and `status` wrap `wg-quick` and `wg show`. On Ubuntu, whose AppArmor profile confines `wg-quick`, it is given a root-owned copy of the config in `/etc/wireguard`, written through `sudo` when not root (`cli/wireguard.go`). The tool needs `wg`, `wg-quick` and, on the relay, `nft`; `expose` needs the `aspire` CLI.
+State and keys live in `$ASPIRE_WG_DIR`, by default the user's configuration directory (`~/.config/aspire-wg`): `private.key`, `wg0.conf` (clients; read by `aspire-wg`, not for `wg-quick`), and on the relay `network.json` and `state.json`. Files with secrets are written with mode `0600`. `state.json` (version 2) holds devices, relays, memberships, sessions and invites; a version 1 file is migrated into a relay called `default` when first read, and kept as `state.json.v1`. `invite` and `revoke` need `--relay-id` once there are several relays, and never pick one. `expose` needs the `aspire` CLI; nothing else is run.
 
 ## Code layout (`src/aspire-wg/`)
 
-- `cmd/aspire-wg`: `main`, wires real commands, clock, randomness and signals into `cli.Env`.
-- `internal/cli`: command implementations. All side effects go through `Env` (directory, command runner, output, clock, randomness, forwarder, sleep) so they are testable without root or real WireGuard.
-- `internal/wgconf`: pure generation of WireGuard configs, address allocation and the `nft` rules.
-- `internal/relay`: persistent store of devices, relays, memberships and invites (file-locked JSON).
+- `cmd/aspire-wg`: `main`, wires the real tunnel, clock, randomness and signals into `cli.Env`.
+- `internal/cli`: command implementations. All side effects go through `Env` (directory, command runner, tunnel, forwarder, output, clock, randomness, sleep) so they are testable with fakes.
+- `internal/tunnel`: the userspace WireGuard device and its TCP stack (dial, listen, peers, status).
+- `internal/gateway`: the relay's `CONNECT` and mapping list, and the consumer's local listeners.
+- `internal/wgconf`: the client configuration file, address allocation and who may reach what (pure).
+- `internal/wgkey`, `internal/filelock`: WireGuard keys; the non-blocking tunnel lock.
+- `internal/relay`: persistent store of devices, relays, memberships, sessions and invites (file-locked JSON).
 - `internal/enroll`: the join protocol, HTTP handler and client.
 - `internal/relayapi`: client of the FolkID Relay API (which lives in `asplund-software`): FolkID sign-in (PKCE, loopback redirect), enrolment and renewal. It talks HTTPS only, or HTTP to this machine. A join link carries its code after `#`; this is an accepted exception to keeping secrets out of URLs, as the fragment is not sent to a server.
 - `internal/agent`: the HTTP API on a unix socket through which another local service manages relays; peer-credential check (Linux). It uses only the store's managed operations (`relay/managed.go`), so it cannot touch relays made on the command line, and it refuses public keys enrolled there (only devices it enrolled itself, marked `managed` in the state).
 - `internal/discover`: parses `aspire describe` JSON into exposable endpoints (fixture in `testdata/`).
-- `internal/forward`: the loopback-to-VPN-address TCP forwarder.
+- `internal/forward`: the TCP forwarder to loopback.
 
-Each package has `_test.go` files (`internal/e2e` holds the opt-in LXC lab tests; `TestTwoRelaysStayIsolatedOnOneInterface` sends real traffic between two relays, and is the one to run after changing the firewall; `TestAspireTemplatePortsReachConsumerThroughRelay` installs the Aspire CLI from aspire.dev on the server, generates a template site, runs it and checks the ports reach the consumer, see its header for how to run it); `TestRelayAPITakesAConsumerFromLinkToOpenPort` runs the real relay API, built from `asplund-software`, with only Keycloak stood in for (`internal/e2e/front`), see its header; run all tests with `go test ./...` from `src/aspire-wg/`. Security properties (default-deny firewall, no wildcard binds, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
+Run all tests with `go test ./...` from `src/aspire-wg/`. Each package has `_test.go` files. `internal/e2e` holds the end-to-end tests:
+
+- `TestUserspaceSharingWithoutPrivileges` runs relay, server, consumer and a hostile client (`e2e/probe`) as real processes over loopback. It needs no privileges and is part of `go test ./...`.
+- The LXC lab tests are opt-in: `sudo ASPIRE_WG_LXC=1 $(command -v go) test -count=1 -v ./internal/e2e`. The test needs root for containers and bridges; `aspire-wg` in them runs as an ordinary user, and the tests check that. `TestTwoRelaysStayIsolatedOnOneInterface` sends real traffic between two relays, and is the one to run after changing who may reach what. `TestAspireTemplatePortsReachConsumerThroughRelay` installs the Aspire CLI from aspire.dev on the server, generates a template site, runs it and checks the ports reach the consumer (see its header); `TestRelayAPITakesAConsumerFromLinkToOpenPort` runs the real relay API, built from `asplund-software`, with only Keycloak stood in for (`internal/e2e/front`, see its header).
+
+Security properties (only granted ports reachable, loopback-only listeners, no privileges, no leaking of describe secrets, single-use tokens, refusing to overwrite keys) are behaviour that must stay covered by tests.
 
 ---
 

@@ -57,15 +57,15 @@ func TestAspireCommandFallsBackToPATH(t *testing.T) {
 }
 
 func TestExposeRunsTheConfiguredAspireCommand(t *testing.T) {
-	env, dr, fw, _ := exposeEnv(t, 1, step{out: describeJSON("x", 12175)})
-	env.Aspire = "/home/dev/.aspire/bin/aspire"
-	if err := runExpose(t, env); err != nil {
+	e := exposeEnv(t, 1, step{out: describeJSON("x", 12175)})
+	e.env.Aspire = "/home/dev/.aspire/bin/aspire"
+	if err := e.run(t); err != nil {
 		t.Fatal(err)
 	}
-	if dr.name != env.Aspire {
-		t.Errorf("ran %q want %q", dr.name, env.Aspire)
+	if e.runner.name != e.env.Aspire {
+		t.Errorf("ran %q want %q", e.runner.name, e.env.Aspire)
 	}
-	if len(fw.syncs) != 1 {
-		t.Errorf("syncs %v", fw.syncs)
+	if len(e.fwd.syncs) != 1 {
+		t.Errorf("syncs %v", e.fwd.syncs)
 	}
 }

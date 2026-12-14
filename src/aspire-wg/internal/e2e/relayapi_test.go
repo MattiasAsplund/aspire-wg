@@ -41,8 +41,6 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 		base = rootfsFrom(t, h, "aspire-wg-e2e-relay-api", "relay-api-rootfs", "image-relay-api")
 	}
 	lab := &lxctest.Lab{R: h, Dir: lxcDir, Base: base}
-	h.Run("", "modprobe", "wireguard")
-	h.Run("", "modprobe", "nf_tables")
 	aspirewg, healthd, front := build(t, h, "./cmd/aspire-wg"), build(t, h, "./internal/e2e/healthd"), build(t, h, "./internal/e2e/front")
 
 	t.Cleanup(func() {
@@ -55,6 +53,7 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	l := newVPNLab(t, lab)
 	for _, s := range []lxctest.Spec{
 		{Name: "relay", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.relay + "/24"}, {Bridge: netB.bridge, Address: netB.relay + "/24"}}},
 		{Name: "server", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.server + "/24"}}},
@@ -63,32 +62,22 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 		if err := lab.AddContainer(s); err != nil {
 			t.Fatal(err)
 		}
-		for path, bin := range map[string][]byte{"/usr/local/bin/aspire-wg": aspirewg, "/usr/local/bin/healthd": healthd, "/usr/local/bin/front": front, "/usr/local/bin/relay-api": api} {
-			if err := lab.Put(s.Name, path, bin, 0o755); err != nil {
-				t.Fatal(err)
-			}
+		l.install(s.Name, aspirewg)
+		for path, bin := range map[string][]byte{"/usr/local/bin/healthd": healthd, "/usr/local/bin/front": front, "/usr/local/bin/relay-api": api} {
+			l.put(s.Name, path, bin, 0o755)
 		}
 	}
 	lab.Put("server", "/usr/local/bin/aspire", []byte("#!/bin/sh\ncat /etc/apphost.json\n"), 0o755)
 	lab.Put("server", "/etc/apphost.json", describeJSON(5000), 0o644)
-	l := &twoRelayLab{t: t, lab: lab, vpn: map[string]string{}}
-	t.Cleanup(func() {
-		if !t.Failed() {
-			return
-		}
-		for _, m := range []string{"relay", "server", "consumer"} {
-			out, _ := lab.Exec(m, "sh", "-c", "tail -n 30 /var/log/*.log; wg show; nft list ruleset 2>&1")
-			t.Logf("--- %s\n%s", m, out)
-		}
-	})
+	l.logsOnFailure("relay", "server", "consumer")
 
 	l.sh("relay", "ip addr add "+relayVIP+"/32 dev lo")
 	l.sh("server", "ip route add "+relayVIP+"/32 via "+netA.relay)
 	l.sh("consumer", "ip route add "+relayVIP+"/32 via "+netB.relay)
-	l.sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP)
-	l.sh("relay", "aspire-wg up")
-	l.background("relay", "serve", "exec aspire-wg serve")
-	l.background("relay", "agent", "exec aspire-wg agent --allow-user "+strconv.Itoa(serviceUID))
+	l.startRelay()
+	l.sh("relay", "mkdir -p /run/aspire-wg && chown 1000:1000 /run/aspire-wg && chmod 755 /run/aspire-wg")
+	agent := "exec aspire-wg agent --socket " + agentSocket + " --allow-user " + strconv.Itoa(serviceUID)
+	l.background("relay", "agent", agent)
 
 	l.sh("relay", `# lxc-attach passes on the caller's locale, which the container may lack.
 		export LC_ALL=C.UTF-8
@@ -166,9 +155,11 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 		t.Errorf("login does not list the relay:\n%s", out)
 	}
 	must("server", "dev", "join --relay-api "+apiURL+" --relay "+relayID+" --mode server --name devbox")
-	l.sh("server", "aspire-wg up")
-	l.vpn["server"] = strings.Split(l.sh("server", "cat /etc/aspire-wg/vpn-address"), "/")[0]
-	server := l.vpn["server"]
+	// address is where the machine's configuration puts it in the VPN.
+	address := func(machine string) string {
+		return strings.Split(l.sh(machine, "awk '/^Address/ {print $3}' "+userDir+"/wg0.conf"), "/")[0]
+	}
+	server := address("server")
 	l.background("server", "web", "exec healthd -listen 127.0.0.1:5000 -name web")
 	l.background("server", "expose", "exec aspire-wg expose --interval 1s")
 
@@ -177,13 +168,14 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 	if out, err := signIn("consumer", "bo", 600, join); err == nil || !strings.Contains(out, "sign in again") {
 		t.Fatalf("a stale sign-in: %v\n%s", err, out)
 	}
-	if out := l.sh("consumer", "ls /etc/aspire-wg 2>/dev/null || true"); out != "" {
+	if out := l.sh("consumer", "ls "+userDir+" 2>/dev/null || true"); out != "" {
 		t.Errorf("a refused join wrote %q", out)
 	}
 
 	out := must("consumer", "bo", join)
-	l.sh("consumer", "aspire-wg up")
-	l.reaches("consumer", server, 5000, "web")
+	l.connect("consumer")
+	l.reaches("consumer", "devbox", 5000, "web")
+	l.unprivileged("relay", "server", "consumer")
 	if !strings.Contains(out, relayID) {
 		t.Errorf("join:\n%s", out)
 	}
@@ -195,11 +187,10 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 	}
 
 	// The hour ends, and a new sign-in starts it again.
-	address := strings.Split(l.sh("consumer", "awk '/^Address/ {print $3}' /etc/aspire-wg/wg0.conf"), "/")[0]
-	l.sh("relay", "nft delete element inet aspire_wg session { "+address+" }")
-	l.refused("consumer", server, 5000)
+	l.setSession(address("consumer"), 0)
+	l.refused("consumer", "devbox", 5000)
 	must("consumer", "bo", "renew --relay-api "+apiURL)
-	l.reaches("consumer", server, 5000, "web")
+	l.reaches("consumer", "devbox", 5000, "web")
 
 	// member is the ID of the only consumer person the owner sees as not blocked.
 	member := func() string {
@@ -223,15 +214,14 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 	}
 	stream := func() {
 		t.Helper()
-		l.background("consumer", "ticks", "exec curl -sSN --max-time 120 http://"+server+":5000/stream")
-		l.streaming("consumer")
+		l.stream("consumer", "devbox", 5000)
 	}
 
 	// Revoking cuts the connection that is already open.
 	stream()
 	call("DELETE", "/v1/relays/"+relayID+"/members/"+member(), "")
 	l.stalls("consumer")
-	l.refused("consumer", server, 5000)
+	l.refused("consumer", "devbox", 5000)
 	if out, err := signIn("consumer", "bo", 0, join); err == nil {
 		t.Errorf("a revoked person joined again:\n%s", out)
 	}
@@ -239,7 +229,7 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 	// Another person on the same machine, and a revocation that the API does not
 	// live to finish: the agent is away, then the API is killed.
 	must("consumer", "cy", join)
-	l.reaches("consumer", server, 5000, "web")
+	l.reaches("consumer", "devbox", 5000, "web")
 	stream()
 	cy := member()
 	l.sh("relay", "pkill -f '[a]spire-wg agent'")
@@ -249,7 +239,7 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 		t.Fatalf("revoking without an agent: %s", status)
 	}
 	l.sh("relay", "pkill -x relay-api")
-	l.background("relay", "agent2", "exec aspire-wg agent --allow-user "+strconv.Itoa(serviceUID))
+	l.background("relay", "agent2", agent)
 	eventually(t, "the agent", 15*time.Second, func() error {
 		code, _, err := l.agentCall(serviceUID, "GET", "/v1/relays", "")
 		if err == nil && code != 200 {
@@ -257,10 +247,18 @@ func TestRelayAPITakesAConsumerFromLinkToOpenPort(t *testing.T) {
 		}
 		return err
 	})
-	l.streaming("consumer") // nothing has closed it yet
+	// Nothing has closed the stream yet.
+	eventually(t, "the stream still flowing", 10*time.Second, func() error {
+		before := l.ticks("consumer")
+		time.Sleep(time.Second)
+		if l.ticks("consumer") == before {
+			return fmt.Errorf("stopped at %d lines", before)
+		}
+		return nil
+	})
 	startAPI("api2")
 	l.stalls("consumer")
-	l.refused("consumer", server, 5000)
+	l.refused("consumer", "devbox", 5000)
 	// The same pass leaves what the database does justify: the developer's server.
 	left := l.agent(200, "GET", "/v1/relays/"+relayID+"/devices", "")
 	if strings.Count(left, `"public_key"`) != 1 || !strings.Contains(left, `"role":"server"`) {
