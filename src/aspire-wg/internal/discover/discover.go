@@ -3,7 +3,8 @@
 //
 // Only the fields needed are decoded. The describe output also carries
 // environment variables (API keys) and URLs with login tokens; none of that
-// is kept: an Endpoint holds a resource name, scheme and port, never a URL.
+// is kept: only resource name, type and state, and the scheme and port of each
+// endpoint, never a URL.
 package discover
 
 import (
@@ -24,9 +25,10 @@ type Endpoint struct {
 
 type describe struct {
 	Resources []struct {
-		DisplayName string `json:"displayName"`
-		State       string `json:"state"`
-		URLs        []struct {
+		DisplayName  string `json:"displayName"`
+		ResourceType string `json:"resourceType"`
+		State        string `json:"state"`
+		URLs         []struct {
 			Name string `json:"name"`
 			URL  string `json:"url"`
 		} `json:"urls"`
@@ -38,15 +40,8 @@ type describe struct {
 // no AppHost is running (that is how `aspire describe` reports it) and is not
 // an error. Anything before the first '{' (banners) is ignored.
 func Parse(out []byte) ([]Endpoint, error) {
-	if len(bytes.TrimSpace(out)) == 0 {
-		return nil, nil
-	}
-	i := bytes.IndexByte(out, '{')
-	if i < 0 {
-		return nil, errors.New("discover: no JSON in aspire describe output")
-	}
-	var d describe
-	if err := json.NewDecoder(bytes.NewReader(out[i:])).Decode(&d); err != nil {
+	d, err := decode(out)
+	if err != nil {
 		return nil, err
 	}
 	seen := map[int]bool{}
@@ -56,23 +51,47 @@ func Parse(out []byte) ([]Endpoint, error) {
 			continue
 		}
 		for _, u := range r.URLs {
-			pu, err := url.Parse(u.URL)
-			if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") {
-				continue
-			}
-			switch pu.Hostname() {
-			case "localhost", "127.0.0.1", "::1":
-			default:
-				continue
-			}
-			port, err := strconv.Atoi(pu.Port())
-			if err != nil || port < 1 || port > 65535 || seen[port] {
+			scheme, port, ok := local(u.URL)
+			if !ok || seen[port] {
 				continue
 			}
 			seen[port] = true
-			eps = append(eps, Endpoint{Resource: r.DisplayName, Name: u.Name, Scheme: pu.Scheme, Port: port})
+			eps = append(eps, Endpoint{Resource: r.DisplayName, Name: u.Name, Scheme: scheme, Port: port})
 		}
 	}
 	slices.SortFunc(eps, func(a, b Endpoint) int { return a.Port - b.Port })
 	return eps, nil
+}
+
+// decode reads the describe output; empty output is no resources.
+func decode(out []byte) (describe, error) {
+	var d describe
+	if len(bytes.TrimSpace(out)) == 0 {
+		return d, nil
+	}
+	i := bytes.IndexByte(out, '{')
+	if i < 0 {
+		return d, errors.New("discover: no JSON in aspire describe output")
+	}
+	err := json.NewDecoder(bytes.NewReader(out[i:])).Decode(&d)
+	return d, err
+}
+
+// local is the scheme and port of a web URL on this machine; nothing else of
+// the URL is kept.
+func local(raw string) (scheme string, port int, ok bool) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", 0, false
+	}
+	switch u.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+	default:
+		return "", 0, false
+	}
+	port, err = strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, false
+	}
+	return u.Scheme, port, true
 }

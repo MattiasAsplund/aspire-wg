@@ -1,7 +1,8 @@
 // End-to-end test with a real Aspire AppHost. On the server container it
 // installs the Aspire CLI from https://aspire.dev, generates a web site from
 // one of the CLI's templates, and runs it. Aspire picks its endpoint ports at
-// random on every run, so the relay cannot know them in advance: the server's
+// random on every run, so the relay cannot know them in advance. Aspire, its
+// AppHost and aspire-wg all run as an ordinary user: the server's
 // `expose` must announce the ports it actually forwards. The consumer must then
 // reach every one of them.
 //
@@ -12,7 +13,7 @@
 //
 //	sudo ASPIRE_WG_LXC=1 ASPIRE_WG_ASPIRE=1 $(command -v go) test -count=1 -v -timeout 30m -run Aspire ./internal/e2e
 //
-// Besides what e2e_test.go needs it uses the host's nft and sysctl: a private
+// Besides what e2e_test.go needs, the test itself uses the host's nft and sysctl: a private
 // NAT table for the server's internet access, removed again afterwards. A host
 // firewall that drops forwarded traffic (firewalld, docker) can block it.
 package e2e
@@ -42,7 +43,7 @@ const (
 	template = "aspire-ts-starter"
 
 	// The container's lxc-attach environment is minimal.
-	serverEnv = "export HOME=/root DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 ASPIRE_CONTAINER_RUNTIME=podman PATH=/root/.aspire/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; "
+	serverEnv = "export HOME=/home/aw DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 ASPIRE_CONTAINER_RUNTIME=podman PATH=/home/aw/.aspire/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; "
 )
 
 func requireAspire(t *testing.T) {
@@ -65,9 +66,7 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 	requireAspire(t)
 	h := lxctest.ExecRunner{}
 	lab := &lxctest.Lab{R: h, Dir: lxcDir, Base: aspireRootfs(t, h)}
-	h.Run("", "modprobe", "wireguard")
-	h.Run("", "modprobe", "nf_tables")
-	aspirewg := build(t, h, "./cmd/aspire-wg")
+	aspirewg, probe := build(t, h, "./cmd/aspire-wg"), build(t, h, "./internal/e2e/probe")
 
 	t.Cleanup(func() {
 		if err := lab.Close(); err != nil {
@@ -81,6 +80,7 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 	}
 	setupNAT(t, h)
 
+	l := newVPNLab(t, lab)
 	for _, s := range []lxctest.Spec{
 		{Name: "relay", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.relay + "/24"}, {Bridge: netB.bridge, Address: netB.relay + "/24"}}},
 		{Name: "server", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.server + "/24"}, {Bridge: natBridge, Address: natServer + "/24"}}},
@@ -89,9 +89,8 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 		if err := lab.AddContainer(s); err != nil {
 			t.Fatal(err)
 		}
-		if err := lab.Put(s.Name, "/usr/local/bin/aspire-wg", aspirewg, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		l.install(s.Name, aspirewg)
+		l.put(s.Name, "/usr/local/bin/probe", probe, 0o755)
 		// `podman export` leaves out /etc/hosts. Without it "localhost" does
 		// not resolve and Aspire's DCP cannot allocate an address for the
 		// frontend ("Service frontend should have valid address").
@@ -108,32 +107,34 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Everything on the server is done by the user; the relay and consumer
+	// commands drop root themselves.
 	sh := func(name, script string) string {
 		t.Helper()
-		out, err := lab.Exec(name, "sh", "-ec", serverEnv+script)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		return strings.TrimSpace(out)
+		return l.sh(name, serverEnv+script)
 	}
-	background := func(name, tag, cmd string) {
+	user := func(script string) string {
 		t.Helper()
-		sh(name, fmt.Sprintf("setsid sh -c '%s' >/var/log/%s.log 2>&1 </dev/null &", cmd, tag))
+		return l.sh("server", serverEnv+asUser(serverEnv+script))
 	}
+	userExec := func(script string) (string, error) {
+		return lab.Exec("server", "sh", "-c", serverEnv+asUser(serverEnv+script))
+	}
+
 	t.Cleanup(func() {
 		if t.Failed() {
 			// Collect evidence while the AppHost is still running.
 			for _, c := range []struct{ name, cmd string }{
-				{"relay", "cat /var/log/serve.log; cat /etc/aspire-wg/state.json; nft list ruleset"},
-				{"server", "cat /var/log/expose.log; wg show; ip -br addr; ss -ltnp; getent hosts localhost; cd /root/demo && aspire describe --non-interactive --nologo; for f in $(ls -t /root/.aspire/logs/* | head -4); do echo \"== $f\"; tail -n 40 $f; done"},
-				{"consumer", "wg show; ip -br addr"},
+				{"relay", "cat /var/log/serve.log; cat " + userDir + "/state.json"},
+				{"server", "cat /var/log/expose.log; aspire-wg status; ss -ltnp; getent hosts localhost; cd /home/aw/demo && aspire describe --non-interactive --nologo; for f in $(ls -t /home/aw/.aspire/logs/* | head -4); do echo \"== $f\"; tail -n 40 $f; done"},
+				{"consumer", "cat /var/log/connect.log; aspire-wg status"},
 			} {
 				out, _ := lab.Exec(c.name, "sh", "-c", serverEnv+c.cmd+" 2>&1")
 				t.Logf("--- %s: %s\n%s", c.name, c.cmd, out)
 			}
 		}
 		// Stop the AppHost the supported way before the container goes.
-		lab.Exec("server", "sh", "-c", serverEnv+"cd /root/demo && aspire stop --non-interactive --nologo")
+		userExec("cd /home/aw/demo && aspire stop --non-interactive --nologo")
 	})
 
 	// Underlay: as in the other lab, the relay answers on one address from
@@ -148,8 +149,8 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 		if _, err := lab.Exec("server", "sh", "-c", "curl -sSf --max-time 20 -o /dev/null https://aspire.dev/install.sh"); err != nil {
 			t.Fatalf("the server container has no internet access (host NAT/firewall? DNS %s): %v", dns, err)
 		}
-		sh("server", "curl -fsSL --retry 3 https://aspire.dev/install.sh -o /tmp/install-aspire.sh && bash /tmp/install-aspire.sh")
-		if v := sh("server", "aspire --version"); !regexp.MustCompile(`^\d+\.\d+`).MatchString(v) {
+		user("curl -fsSL --retry 3 https://aspire.dev/install.sh -o /tmp/install-aspire.sh && bash /tmp/install-aspire.sh")
+		if v := user("aspire --version"); !regexp.MustCompile(`^\d+\.\d+`).MatchString(v) {
 			t.Fatalf("unexpected `aspire --version`: %q", v)
 		}
 	})
@@ -159,50 +160,23 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 
 	// 2. Generate the web site from a template.
 	t.Run("generate the web site from a template", func(t *testing.T) {
-		sh("server", "cd /root && aspire new "+template+" -n demo -o /root/demo --non-interactive --nologo --suppress-agent-init --agents none --skills none")
-		sh("server", "test -f /root/demo/apphost.mts -o -f /root/demo/apphost.cs -o -f /root/demo/apphost.go -o -f /root/demo/apphost.py")
+		user("cd /home/aw && aspire new " + template + " -n demo -o /home/aw/demo --non-interactive --nologo --suppress-agent-init --agents none --skills none")
+		user("test -f /home/aw/demo/apphost.mts -o -f /home/aw/demo/apphost.cs -o -f /home/aw/demo/apphost.go -o -f /home/aw/demo/apphost.py")
 	})
 	if t.Failed() {
 		return
 	}
 
 	// 3. The VPN. The relay only opens what servers announce.
-	initOut := sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP)
-	m := regexp.MustCompile(`public key (\S+)`).FindStringSubmatch(initOut)
-	if m == nil {
-		t.Fatalf("no relay key in %q", initOut)
-	}
-	relayKey := m[1]
-	sh("relay", "aspire-wg up")
-	background("relay", "serve", "exec aspire-wg serve")
-	eventually(t, "enrolment endpoint", 15*time.Second, func() error {
-		_, err := lab.Exec("relay", "curl", "-s", "-o", "/dev/null", "--max-time", "2", enrolURL+"/")
-		return err
-	})
-	vpnAddr := map[string]string{}
-	join := func(name, role string) {
-		t.Helper()
-		inv := sh("relay", "aspire-wg invite --role "+role+" --url "+enrolURL)
-		tok := regexp.MustCompile(`join (\S+) --relay`).FindStringSubmatch(inv)
-		if tok == nil {
-			t.Fatalf("no token in %q", inv)
-		}
-		out := sh(name, fmt.Sprintf("aspire-wg join %s --relay %s --relay-key %s --name %s --mode %s", tok[1], enrolURL, relayKey, name, role))
-		a := regexp.MustCompile(`with address (\S+)`).FindStringSubmatch(out)
-		if a == nil {
-			t.Fatalf("no address in %q", out)
-		}
-		vpnAddr[name] = a[1]
-		sh(name, "aspire-wg up")
-	}
-	join("server", "server")
-	join("consumer", "consumer")
+	l.startRelay()
+	l.join("server", "", "server", "server")
+	l.join("consumer", "", "consumer", "consumer")
 
 	// 4. Run the site. Its ports are chosen by Aspire, not by us.
-	sh("server", "cd /root/demo && aspire run --detach --non-interactive --nologo")
+	user("cd /home/aw/demo && aspire run --detach --non-interactive --nologo")
 	var eps []discover.Endpoint
 	eventually(t, "the AppHost to report its web endpoints", 5*time.Minute, func() error {
-		out, err := lab.Exec("server", "sh", "-c", serverEnv+"cd /root/demo && aspire describe --format Json --non-interactive --nologo")
+		out, err := userExec("cd /home/aw/demo && aspire describe --format Json --non-interactive --nologo")
 		if err != nil {
 			return err
 		}
@@ -221,12 +195,13 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 	slices.Sort(want)
 	t.Logf("Aspire chose these ephemeral ports: %v", want)
 
-	background("server", "expose", "cd /root/demo && exec aspire-wg expose --interval 2s")
+	l.background("server", "expose", serverEnv+"cd /home/aw/demo && exec aspire-wg expose --interval 2s")
+	l.connect("consumer")
 
-	// 5. The ports must arrive on the relay (state and firewall) ...
+	// 5. The ports must arrive on the relay ...
 	t.Run("the ephemeral ports are transferred to the relay", func(t *testing.T) {
 		eventually(t, "relay state to hold the server's ports", 60*time.Second, func() error {
-			out, err := lab.Exec("relay", "cat", "/etc/aspire-wg/state.json")
+			out, err := lab.Exec("relay", "cat", userDir+"/state.json")
 			if err != nil {
 				return err
 			}
@@ -239,48 +214,53 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 			}
 			return nil
 		})
-		rules, err := lab.Exec("relay", "nft", "list", "set", "inet", "aspire_wg", "access")
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, p := range want {
-			if !regexp.MustCompile(fmt.Sprintf(`\. %d\b`, p)).MatchString(rules) {
-				t.Errorf("port %d is not open in the relay's firewall:\n%s", p, rules)
-			}
-		}
 	})
 
-	// ... and every one of them must be reachable from the consumer.
-	code := func(port int) string {
-		out, _ := lab.Exec("consumer", "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", fmt.Sprintf("http://%s:%d/", vpnAddr["server"], port))
+	// ... and every one of them must be reachable from the consumer, on its own
+	// loopback.
+	code := func(address string) string {
+		out, _ := lab.Exec("consumer", "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", "http://"+address+"/")
 		return strings.TrimSpace(out)
 	}
+	var opened []string
 	t.Run("the consumer reaches every port", func(t *testing.T) {
+		l.t = t
 		for _, e := range eps {
+			at := l.local("consumer", "server", e.Port)
+			opened = append(opened, at)
 			eventually(t, fmt.Sprintf("%s (port %d) from the consumer", e.Resource, e.Port), 60*time.Second, func() error {
-				if c := code(e.Port); !reachable(c) {
+				if c := code(at); !reachable(c) {
 					return fmt.Errorf("no HTTP answer (curl status %q)", c)
 				}
 				return nil
 			})
 		}
 	})
+	l.t = t
+
+	t.Run("nothing needs privileges", func(t *testing.T) {
+		l.t = t
+		l.unprivileged("relay", "server", "consumer")
+	})
 
 	t.Run("a port nobody announced stays closed", func(t *testing.T) {
-		unused := 1
-		for slices.Contains(want, unused+40000) {
+		l.t = t
+		unused := 40001
+		for slices.Contains(want, unused) {
 			unused++
 		}
-		if c := code(unused + 40000); reachable(c) {
-			t.Errorf("port %d answered although nobody announced it", unused+40000)
-		}
+		l.hostile("consumer", "connect --interval 1s", map[string]string{
+			fmt.Sprintf("connect:%s:%d", l.vpn["server"], want[0]): "open",
+			fmt.Sprintf("connect:%s:%d", l.vpn["server"], unused):  "refused",
+		})
 	})
 
 	// 6. Stopping the AppHost closes its ports on the relay again.
 	t.Run("stopping the AppHost closes the ports on the relay", func(t *testing.T) {
-		sh("server", "cd /root/demo && aspire stop --non-interactive --nologo")
+		l.t = t
+		user("cd /home/aw/demo && aspire stop --non-interactive --nologo")
 		eventually(t, "relay to drop the ports", 60*time.Second, func() error {
-			out, err := lab.Exec("relay", "cat", "/etc/aspire-wg/state.json")
+			out, err := lab.Exec("relay", "cat", userDir+"/state.json")
 			if err != nil {
 				return err
 			}
@@ -290,8 +270,11 @@ func TestAspireTemplatePortsReachConsumerThroughRelay(t *testing.T) {
 			return nil
 		})
 		for _, p := range want {
-			if c := code(p); reachable(c) {
-				t.Errorf("port %d still answers after the AppHost stopped", p)
+			l.notOffered("consumer", "server", p)
+		}
+		for _, at := range opened {
+			if c := code(at); reachable(c) {
+				t.Errorf("%s still answers after the AppHost stopped", at)
 			}
 		}
 	})

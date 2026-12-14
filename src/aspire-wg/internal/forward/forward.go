@@ -19,7 +19,8 @@ import (
 )
 
 type Forwarder struct {
-	bind netip.Addr
+	bind   netip.Addr
+	listen func(port int) (net.Listener, error)
 
 	mu        sync.Mutex
 	closed    bool
@@ -27,11 +28,20 @@ type Forwarder struct {
 	conns     map[net.Conn]struct{}
 }
 
+// New forwards from ports of the host's address bind.
 func New(bind netip.Addr) (*Forwarder, error) {
+	return NewOn(bind, func(port int) (net.Listener, error) {
+		return net.Listen("tcp", net.JoinHostPort(bind.String(), strconv.Itoa(port)))
+	})
+}
+
+// NewOn is New with another way to listen, such as on a userspace tunnel whose
+// address is bind.
+func NewOn(bind netip.Addr, listen func(port int) (net.Listener, error)) (*Forwarder, error) {
 	if !bind.IsValid() || bind.IsUnspecified() {
 		return nil, errors.New("forward: bind address must be a specific address, not a wildcard")
 	}
-	return &Forwarder{bind: bind, listeners: map[int]net.Listener{}, conns: map[net.Conn]struct{}{}}, nil
+	return &Forwarder{bind: bind, listen: listen, listeners: map[int]net.Listener{}, conns: map[net.Conn]struct{}{}}, nil
 }
 
 // Sync makes the set of forwarded ports equal to ports. Ports that could not
@@ -61,7 +71,7 @@ func (f *Forwarder) Sync(ports []int) map[int]error {
 			failed[p] = fmt.Errorf("forward: invalid port %d", p)
 			continue
 		}
-		l, err := net.Listen("tcp", net.JoinHostPort(f.bind.String(), strconv.Itoa(p)))
+		l, err := f.listen(p)
 		if err != nil {
 			failed[p] = err
 			continue
@@ -141,7 +151,7 @@ func (f *Forwarder) handle(client net.Conn, port int) {
 	done := make(chan struct{}, 2)
 	pipe := func(dst, src net.Conn) {
 		io.Copy(dst, src)
-		if tc, ok := dst.(*net.TCPConn); ok {
+		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
 			tc.CloseWrite()
 		}
 		done <- struct{}{}

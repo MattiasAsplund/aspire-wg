@@ -15,13 +15,15 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
-	"time"
 
 	"aspirewg/internal/relay"
 	"aspirewg/internal/wgconf"
 )
 
 const maxBody = 4096
+
+// maxAnnouncement bounds what a server says about its ports and resources.
+const maxAnnouncement = 128 << 10
 
 type JoinRequest struct {
 	Token     string `json:"token"`
@@ -96,7 +98,7 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error, startSessi
 		})
 	})
 	mux.HandleFunc("POST /v1/memberships", func(w http.ResponseWriter, r *http.Request) {
-		addr, ok := vpnPeer(w, r, n)
+		addr, ok := VPNPeer(w, r, n)
 		if !ok {
 			return
 		}
@@ -133,15 +135,15 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error, startSessi
 		json.NewEncoder(w).Encode(MembershipResponse{RelayID: m.RelayID, Role: m.Role})
 	})
 	mux.HandleFunc("POST /v1/ports", func(w http.ResponseWriter, r *http.Request) {
-		addr, ok := vpnPeer(w, r, n)
+		addr, ok := VPNPeer(w, r, n)
 		if !ok {
 			return
 		}
 		var req portsRequest
-		if !decode(w, r, &req) {
+		if !decodeUpTo(w, r, &req, maxAnnouncement) {
 			return
 		}
-		changed, err := s.SetPorts(addr, req.RelayID, req.Ports)
+		changed, err := s.SetShared(addr, req.RelayID, req.Ports, req.Resources)
 		switch {
 		case errors.Is(err, relay.ErrNotFound):
 			// The same answer for a relay that does not exist, so that relay
@@ -169,11 +171,11 @@ func Handler(s *relay.Store, n wgconf.Network, onChange func() error, startSessi
 	return mux
 }
 
-// vpnPeer returns the VPN address a request came from, or refuses it.
+// VPNPeer returns the VPN address a request came from, or refuses it.
 // Authentication is that address: only a tunnel carrying a device's key can
 // originate it. Anything that did not arrive on the relay's own VPN address is
 // refused, so the public listener cannot be used to claim a VPN address.
-func vpnPeer(w http.ResponseWriter, r *http.Request, n wgconf.Network) (netip.Addr, bool) {
+func VPNPeer(w http.ResponseWriter, r *http.Request, n wgconf.Network) (netip.Addr, bool) {
 	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
 		if ap, err := netip.ParseAddrPort(la.String()); err != nil || ap.Addr().Unmap() != wgconf.RelayAddr(n.Subnet) {
 			http.Error(w, "not available here", http.StatusForbidden)
@@ -190,7 +192,11 @@ func vpnPeer(w http.ResponseWriter, r *http.Request, n wgconf.Network) (netip.Ad
 
 // decode reads a small JSON request into v, or refuses it.
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	return decodeUpTo(w, r, v, maxBody)
+}
+
+func decodeUpTo(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
@@ -208,6 +214,8 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 type portsRequest struct {
 	RelayID string `json:"relay_id,omitempty"`
 	Ports   []int  `json:"ports"`
+	// Resources is for display only.
+	Resources []wgconf.Resource `json:"resources,omitempty"`
 }
 
 // send posts body to the relay. A status other than 200 is an error that
@@ -222,7 +230,7 @@ func send(ctx context.Context, baseURL, path, refusal string, body, out any) err
 		return err
 	}
 	hr.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(hr)
+	resp, err := client(ctx).Do(hr)
 	if err != nil {
 		return err
 	}
@@ -259,9 +267,9 @@ func AddMembership(ctx context.Context, baseURL string, req MembershipRequest) (
 // AnnouncePorts tells the relay which TCP ports this server publishes for a
 // relay; relayID may be empty if it is a server in only one. Like
 // AddMembership, it must be sent over the VPN.
-func AnnouncePorts(ctx context.Context, baseURL, relayID string, ports []int) error {
+func AnnouncePorts(ctx context.Context, baseURL, relayID string, ports []int, resources ...wgconf.Resource) error {
 	if ports == nil {
 		ports = []int{}
 	}
-	return send(ctx, baseURL, "/v1/ports", "relay refused the port list", portsRequest{RelayID: relayID, Ports: ports}, nil)
+	return send(ctx, baseURL, "/v1/ports", "relay refused the port list", portsRequest{RelayID: relayID, Ports: ports, Resources: resources}, nil)
 }

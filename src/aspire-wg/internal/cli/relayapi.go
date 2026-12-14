@@ -13,6 +13,7 @@ import (
 
 	"aspirewg/internal/relayapi"
 	"aspirewg/internal/wgconf"
+	"aspirewg/internal/wgkey"
 )
 
 // signInTime is how long a person has to sign in.
@@ -88,18 +89,17 @@ func cmdRenew(ctx context.Context, env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	tunnel, err := env.currentTunnel()
+	client, err := env.readClient()
 	if err != nil {
-		return err
+		return fmt.Errorf("renew: %w", err)
 	}
-	if !tunnel.enrolled {
+	if !client.enrolled {
 		return errors.New("renew: this machine has not joined a relay")
 	}
-	out, err := env.Runner.Run(tunnel.private, "wg", "pubkey")
+	pub, err := wgkey.Public(client.private)
 	if err != nil {
-		return err
+		return fmt.Errorf("renew: %w", err)
 	}
-	pub := strings.TrimSpace(out)
 	token, err := env.signIn(ctx, api)
 	if err != nil {
 		return err
@@ -160,25 +160,17 @@ func joinAPI(ctx context.Context, env Env, args []string) error {
 		return err
 	}
 	// Everything that can be refused is, before anyone is asked to sign in.
-	tunnel, err := env.currentTunnel()
+	client, err := env.readClient()
 	if err != nil {
-		return err
+		return fmt.Errorf("join: %w", err)
 	}
-	priv, pub := tunnel.private, ""
-	var local []LocalNetwork
-	if !tunnel.enrolled {
-		// An enrolled machine keeps its tunnel, which is on the VPN subnet.
-		if local, err = env.localNetworks(); err != nil {
-			return err
-		}
+	priv, pub := client.private, ""
+	if client.enrolled {
+		pub, err = wgkey.Public(priv)
+	} else {
+		priv, pub, err = wgkey.Generate(env.Rand)
 	}
-	if tunnel.enrolled {
-		out, err := env.Runner.Run(priv, "wg", "pubkey")
-		if err != nil {
-			return err
-		}
-		pub = strings.TrimSpace(out)
-	} else if priv, pub, err = env.genKeys(); err != nil {
+	if err != nil {
 		return err
 	}
 
@@ -204,46 +196,10 @@ func joinAPI(ctx context.Context, env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	return env.writeEnrolment(tunnel, priv, *mode, *name, local, got)
+	return env.writeEnrolment(client, priv, *mode, got)
 }
 
-type tunnel struct {
-	enrolled bool
-	private  string
-	address  netip.Prefix
-	relayKey string
-}
-
-// currentTunnel reads this machine's configuration, if it is a client's.
-func (e Env) currentTunnel() (tunnel, error) {
-	if exists(e.path("network.json")) {
-		return tunnel{}, errors.New("join: this machine is the relay host; join from a server or consumer")
-	}
-	path := e.path(iface + ".conf")
-	if !exists(path) {
-		return tunnel{}, nil
-	}
-	refuse := fmt.Errorf("join: %s already exists and is not an aspire-wg client configuration; refusing to overwrite it", path)
-	conf, err := os.ReadFile(path)
-	if err != nil {
-		return tunnel{}, fmt.Errorf("join: this machine is already enrolled, but its configuration cannot be read: %w", err)
-	}
-	t := tunnel{enrolled: true}
-	if t.address, err = wgconf.ParsePrefix(string(conf)); err != nil {
-		return tunnel{}, refuse
-	}
-	if t.relayKey, err = wgconf.ParseRelayKey(string(conf)); err != nil {
-		return tunnel{}, refuse
-	}
-	private, err := os.ReadFile(e.path("private.key"))
-	if err != nil {
-		return tunnel{}, refuse
-	}
-	t.private = strings.TrimSpace(string(private))
-	return t, nil
-}
-
-func (e Env) writeEnrolment(t tunnel, priv, mode, name string, local []LocalNetwork, got relayapi.Enrolment) error {
+func (e Env) writeEnrolment(t clientConfig, priv, mode string, got relayapi.Enrolment) error {
 	if got.Role != mode {
 		return fmt.Errorf("join: asked to be a %s, answered %q; not writing configuration", mode, got.Role)
 	}
@@ -255,15 +211,11 @@ func (e Env) writeEnrolment(t tunnel, priv, mode, name string, local []LocalNetw
 	if err != nil {
 		return err
 	}
-	prefix := netip.PrefixFrom(addr, subnet.Bits())
 	if t.enrolled {
 		if got.RelayPublicKey != t.relayKey || addr != t.address.Addr() {
 			return errors.New("join: this machine is enrolled with another relay host; its configuration is unchanged")
 		}
 	} else {
-		if err := checkSubnet(subnet, local); err != nil {
-			return fmt.Errorf("join: %w\nthe relay has registered this machine as %q: remove that device in the relay service, then remove that network and join again", err, name)
-		}
 		if err := os.MkdirAll(e.Dir, 0o700); err != nil {
 			return err
 		}
@@ -275,17 +227,10 @@ func (e Env) writeEnrolment(t tunnel, priv, mode, name string, local []LocalNetw
 			return err
 		}
 	}
-	// Only servers run expose, so only they publish their address.
-	if mode == string(wgconf.RoleServer) {
-		if err := e.publishAddress(prefix); err != nil {
-			return err
-		}
-	}
 	fmt.Fprintf(e.Out, "joined relay %s as %s with address %s\n", got.RelayID, mode, addr)
 	if t.enrolled {
 		fmt.Fprintln(e.Out, "the tunnel is unchanged")
-	} else {
-		fmt.Fprintln(e.Out, "bring the tunnel up with: aspire-wg up")
 	}
+	fmt.Fprintln(e.Out, nextStep(wgconf.Role(mode)))
 	return nil
 }

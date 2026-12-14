@@ -1,6 +1,9 @@
 // Package cli implements the aspire-wg commands. All side effects go through
-// Env (directory, command runner, output, clock, randomness) so it can be
-// tested without root or a real WireGuard.
+// Env (directory, command runner, tunnel, output, clock, randomness) so it can
+// be tested without a real network.
+//
+// Nothing here needs root: WireGuard runs inside the process (see package
+// tunnel), so there is no interface, route or firewall rule to manage.
 package cli
 
 import (
@@ -15,27 +18,26 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"aspirewg/internal/discover"
 	"aspirewg/internal/enroll"
 	"aspirewg/internal/relay"
+	"aspirewg/internal/tunnel"
 	"aspirewg/internal/wgconf"
+	"aspirewg/internal/wgkey"
 )
 
 const (
-	iface = wgconf.Interface
+	iface = wgconf.Interface // names the client's configuration file
 	// Clear of the usual container networks; Podman takes 10.88.0.0/16.
 	defaultNet  = "10.213.0.0/24"
 	defaultPort = 51820
 	enrolPort   = wgconf.DefaultEnrolPort
-
-	reconcileEvery = 30 * time.Second
 )
 
+// Runner runs other programs; only the Aspire CLI is one.
 type Runner interface {
 	Run(stdin, name string, args ...string) (string, error)
 }
@@ -51,35 +53,34 @@ type Env struct {
 	Runner Runner
 	// Aspire is the command that runs the Aspire CLI (empty: "aspire").
 	Aspire string
-	// GOOS is the operating system, as in runtime.GOOS.
-	GOOS string
-	// WireGuardDir is where wg-quick has to find its configuration, if it may
-	// not read it from Dir (see WireGuardDir). Empty: it is used from Dir.
-	WireGuardDir string
-	// Sudo says that we are not root, so what needs root in WireGuardDir is run
-	// with sudo.
-	Sudo bool
-	Out  io.Writer
-	Now  func() time.Time
-	Rand io.Reader
+	Out    io.Writer
+	Now    func() time.Time
+	Rand   io.Reader
 
-	NewForwarder func(bind netip.Addr) (Forwarder, error)
+	// StartTunnel starts the userspace WireGuard device.
+	StartTunnel func(tunnel.Config) (Tunnel, error)
+	// NewForwarder forwards ports that listen accepts on the address bind.
+	NewForwarder func(bind netip.Addr, listen func(port int) (net.Listener, error)) (Forwarder, error)
 	Sleep        func(ctx context.Context, d time.Duration) error // returns ctx.Err() if cancelled
 
 	// AnnouncePorts tells the relay (at the given enrolment URL) which TCP
-	// ports this server publishes. nil disables announcing.
-	AnnouncePorts func(ctx context.Context, relayURL, relayID string, ports []int) error
+	// ports this server publishes and what to show about its resources. nil disables announcing. The context says
+	// how to send it through the tunnel (see enroll.Via).
+	AnnouncePorts func(ctx context.Context, relayURL, relayID string, ports []int, resources []wgconf.Resource) error
 
 	// AddMembership asks the relay (over the VPN) to add this machine to
 	// another relay. nil means enroll.AddMembership.
 	AddMembership func(ctx context.Context, relayURL string, req enroll.MembershipRequest) (enroll.MembershipResponse, error)
 
-	// LocalNetworks lists the networks this machine is already on, so that join
-	// can refuse a VPN subnet that collides with one. nil disables the check.
-	LocalNetworks func() ([]LocalNetwork, error)
-
 	// OpenBrowser is given the sign-in page, which is also printed. nil: only printed.
 	OpenBrowser func(page string)
+
+	// In is where a person answers a question (see open). nil: nobody answers.
+	In io.Reader
+	// What register-links needs to know of this machine: its system, the
+	// user's home and data directories (XDG_DATA_HOME, may be empty) and the
+	// full path of this program.
+	GOOS, Home, DataHome, Exe string
 }
 
 const usage = `usage: aspire-wg <command>
@@ -87,7 +88,7 @@ const usage = `usage: aspire-wg <command>
   init intermediate --endpoint host:port [--subnet CIDR]
   relay create <label> | list | delete <id>                     (relay)
   invite [--relay-id ID] --role server|consumer [--ttl 15m] [--url http://host:51821]
-  serve [--listen :51821]            (relay: enrolment endpoint)
+  serve [--listen :51821]            (relay: the VPN, the port mappings and enrolment)
   agent --allow-user NAME|UID [--socket PATH]
                                      (relay: let one local user manage relays of its own)
   join <token> --relay URL --name NAME [--relay-key KEY] [--mode server|consumer]
@@ -95,13 +96,21 @@ const usage = `usage: aspire-wg <command>
   join --relay-api URL --relay ID --mode server|consumer [--name NAME]
   login --relay-api URL
   renew --relay-api URL              (consumer: start this machine's hour of access again)
-                                     (on an enrolled machine, adds the invite's relay; tunnel up)
-  expose [--relay-id ID] [--apphost PATH] [--interval 5s] [--bind ADDR]
-                                     (server: publish the running AppHost's endpoints on the VPN address)
+                                     (on an enrolled machine, join adds the invite's relay;
+                                     stop expose or connect first)
+  expose [--relay-id ID] [--apphost PATH] [--share ID=APPHOST]... [--interval 5s]
+                                     (server: share the running AppHost's endpoints)
+  connect [--interval 5s]            (consumer: open what is shared with you on 127.0.0.1)
   revoke [--relay-id ID] <name>      (relay)
   activate [--relay-id ID] <name>    (relay: renew a consumer's access)
-  up | down | status
-  --reset                            (take the tunnel down and delete this machine's configuration)`
+  status
+  register-links [--remove]          (have this user's desktop open aspire-wg:// join links)
+  open aspire-wg://join?relay-api=URL#CODE
+                                     (what such a link runs: asks, then joins as a consumer)
+  --reset                            (delete this machine's configuration)
+
+No command needs root. The configuration is in $ASPIRE_WG_DIR, by default
+~/.config/aspire-wg.`
 
 func (e Env) path(f string) string { return filepath.Join(e.Dir, f) }
 
@@ -137,15 +146,16 @@ func Run(ctx context.Context, env Env, args []string) error {
 		return cmdActivate(env, args[1:])
 	case "expose":
 		return cmdExpose(ctx, env, args[1:])
-	case "up", "down":
-		return env.tunnel(args[0])
+	case "connect":
+		return cmdConnect(ctx, env, args[1:])
 	case "status":
-		out, err := env.Runner.Run("", "wg", "show", iface, "dump")
-		if err != nil {
-			return explainStatus(err)
-		}
-		fmt.Fprint(env.Out, FormatStatus(out, env.Now()))
-		return nil
+		return cmdStatus(env)
+	case "open":
+		return cmdOpen(ctx, env, args[1:])
+	case "register-links":
+		return cmdRegisterLinks(env, args[1:])
+	case "up", "down":
+		return fmt.Errorf("%s: there is no network interface any more: serve, expose and connect each run the tunnel while they run", args[0])
 	}
 	return fmt.Errorf("unknown command %q\n%s", args[0], usage)
 }
@@ -165,19 +175,6 @@ func writeFile(path string, data []byte) error {
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
-
-func (e Env) genKeys() (priv, pub string, err error) {
-	out, err := e.Runner.Run("", "wg", "genkey")
-	if err != nil {
-		return "", "", err
-	}
-	priv = strings.TrimSpace(out)
-	out, err = e.Runner.Run(priv, "wg", "pubkey")
-	if err != nil {
-		return "", "", err
-	}
-	return priv, strings.TrimSpace(out), nil
-}
 
 func cmdInit(env Env, args []string) error {
 	if len(args) == 0 || args[0] != "intermediate" {
@@ -212,16 +209,15 @@ func cmdInit(env Env, args []string) error {
 	if exists(env.path("private.key")) || exists(env.path(iface+".conf")) {
 		return fmt.Errorf("init: %s already initialised; refusing to overwrite keys", env.Dir)
 	}
-	priv, pub, err := env.genKeys()
+	priv, pub, err := wgkey.Generate(env.Rand)
 	if err != nil {
 		return err
 	}
 	n := wgconf.Network{Subnet: prefix.Masked(), Endpoint: *endpoint, ListenPort: listen, RelayKey: pub}
 	nb, _ := json.MarshalIndent(n, "", "  ")
 	for f, data := range map[string][]byte{
-		"private.key":   []byte(priv + "\n"),
-		"network.json":  nb,
-		iface + ".conf": []byte(wgconf.RenderRelay(priv, n, nil)),
+		"private.key":  []byte(priv + "\n"),
+		"network.json": nb,
 	} {
 		if err := writeFile(env.path(f), data); err != nil {
 			return err
@@ -238,7 +234,7 @@ func cmdInit(env Env, args []string) error {
 	if _, err := s.DefaultRelay(); err != nil { // writes state.json
 		return err
 	}
-	fmt.Fprintf(env.Out, "relay initialised; public key %s\nstart it with: aspire-wg up\n", pub)
+	fmt.Fprintf(env.Out, "relay initialised; public key %s\nstart it with: aspire-wg serve\n", pub)
 	return nil
 }
 
@@ -292,73 +288,8 @@ func cmdInvite(env Env, args []string) error {
 	return nil
 }
 
-// Reload brings the relay's firewall, wg0.conf and running interface up to date
-// with the state. It holds the state lock while doing so, so that the last
-// reload to finish has applied the newest state. If anything fails, all access
-// between peers is closed until a later reload succeeds.
-func Reload(env Env) error {
-	n, err := loadNetwork(env)
-	if err != nil {
-		return errors.Join(err, env.closeAccess(n))
-	}
-	applied := false
-	s, err := openStore(env, n)
-	if err == nil {
-		err = s.WithMembers(func(members []relay.Member) error {
-			applied = true
-			if err := env.apply(n, members); err != nil {
-				return errors.Join(err, env.closeAccess(n))
-			}
-			return nil
-		})
-	}
-	if err != nil && !applied { // the state could not be read
-		err = errors.Join(err, env.closeAccess(n))
-	}
-	return err
-}
-
-// apply makes the system match members. The firewall goes first: a peer must
-// never be connected under rules made for someone else.
-func (e Env) apply(n wgconf.Network, members []relay.Member) error {
-	priv, err := os.ReadFile(e.path("private.key"))
-	if err != nil {
-		return err
-	}
-	conf := e.path(iface + ".conf")
-	if err := writeFile(conf, []byte(wgconf.RenderRelay(strings.TrimSpace(string(priv)), n, members))); err != nil {
-		return err
-	}
-	if _, err := e.Runner.Run(wgconf.FirewallScript(n, members), "nft", "-f", "-"); err != nil {
-		return err
-	}
-	if conf, _, err = e.tunnelConf(); err != nil {
-		return err
-	}
-	// syncconf adds and removes peers without dropping the other tunnels.
-	_, err = e.Runner.Run("", "bash", "-c", `wg syncconf "$1" <(wg-quick strip "$2")`, "_", iface, conf)
-	return err
-}
-
-// startSession lets a consumer use its grants until it has been idle too long.
-func (e Env) startSession(consumer netip.Addr) error {
-	_, err := e.Runner.Run(wgconf.SessionScript(consumer), "nft", "-f", "-")
-	return err
-}
-
-// closeAccess withdraws every grant. It loads the whole table with none, which
-// also covers a missing table, and failing that empties the set of grants.
-func (e Env) closeAccess(n wgconf.Network) error {
-	_, err := e.Runner.Run(wgconf.FirewallScript(n, nil), "nft", "-f", "-")
-	if err == nil {
-		return nil
-	}
-	if _, ferr := e.Runner.Run("", "nft", "flush", "set", "inet", "aspire_wg", "access"); ferr != nil {
-		return fmt.Errorf("could not close access, check the firewall: %w", errors.Join(err, ferr))
-	}
-	return fmt.Errorf("closed access by emptying the grants: %w", err)
-}
-
+// ServeHandler is the enrolment protocol of this relay host. A running serve
+// notices the changes by itself.
 func ServeHandler(env Env) (http.Handler, error) {
 	n, err := loadNetwork(env)
 	if err != nil {
@@ -368,85 +299,15 @@ func ServeHandler(env Env) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	startSession := func(a netip.Addr) {
-		if err := env.startSession(a); err != nil {
-			fmt.Fprintf(env.Out, "warning: %s joined without access: %v; grant it with `aspire-wg activate`\n", a, err)
+	return env.enrolHandler(s, n, func() error { return nil }), nil
+}
+
+func (e Env) enrolHandler(s *relay.Store, n wgconf.Network, onChange func() error) http.Handler {
+	return enroll.Handler(s, n, onChange, func(a netip.Addr) {
+		if err := s.StartSession(a); err != nil {
+			fmt.Fprintf(e.Out, "warning: %s joined without access: %v; grant it with `aspire-wg activate`\n", a, err)
 		}
-	}
-	return enroll.Handler(s, n, func() error { return Reload(env) }, startSession), nil
-}
-
-func cmdServe(ctx context.Context, env Env, args []string) error {
-	fs := newFlags("serve")
-	listen := fs.String("listen", ":"+strconv.Itoa(enrolPort), "enrolment listen address")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	// The firewall lets peers reach the relay on this port only, so record it
-	// for this and every later reload.
-	if err := env.recordEnrolPort(*listen); err != nil {
-		return err
-	}
-	h, err := ServeHandler(env)
-	if err != nil {
-		return err
-	}
-	srv := &http.Server{Addr: *listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
-	ctx, stop := context.WithCancel(ctx)
-	defer stop()
-	go func() { <-ctx.Done(); srv.Shutdown(context.Background()) }()
-	fmt.Fprintf(env.Out, "enrolment endpoint on %s (plain HTTP; tokens are single-use, pin the relay key with --relay-key)\n", *listen)
-	warning := env.reconcile("")
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for env.Sleep(ctx, reconcileEvery) == nil {
-			warning = env.reconcile(warning)
-		}
-	}()
-	err = srv.ListenAndServe()
-	stop()
-	<-done
-	if !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
-}
-
-// reconcile reapplies the state, repairing anything an earlier failure or
-// another program left behind. It reports a failure only when it differs from
-// the previous one, which it returns.
-func (e Env) reconcile(previous string) string {
-	err := Reload(e)
-	if err == nil {
-		return ""
-	}
-	if w := err.Error(); w != previous {
-		fmt.Fprintf(e.Out, "warning: could not apply the state; access is closed, will retry: %v\n", err)
-		return w
-	}
-	return previous
-}
-
-func (e Env) recordEnrolPort(listen string) error {
-	_, service, err := net.SplitHostPort(listen)
-	if err != nil {
-		return fmt.Errorf("serve: --listen: %w", err)
-	}
-	port, err := net.LookupPort("tcp", service)
-	if err != nil {
-		return fmt.Errorf("serve: --listen: %w", err)
-	}
-	n, err := loadNetwork(e)
-	if err != nil || port == 0 || port == n.EnrolPort {
-		return err
-	}
-	n.EnrolPort = port
-	b, err := json.MarshalIndent(n, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFile(e.path("network.json"), b)
+	})
 }
 
 func cmdRevoke(env Env, args []string) error {
@@ -471,7 +332,7 @@ func cmdRevoke(env Env, args []string) error {
 		}
 		return err
 	}
-	return Reload(env)
+	return nil // a running serve applies it within a second
 }
 
 // cmdActivate gives a consumer a new session. It exists only on the relay host:
@@ -498,8 +359,8 @@ func cmdActivate(env Env, args []string) error {
 		if m.Role != wgconf.RoleConsumer {
 			return fmt.Errorf("activate: %q is a %s there; only consumers need a session", name, m.Role)
 		}
-		if err := env.startSession(m.Address); err != nil {
-			return fmt.Errorf("activate: could not start the session (is the tunnel up? run `aspire-wg up`): %w", err)
+		if err := s.StartSession(m.Address); err != nil {
+			return fmt.Errorf("activate: could not start the session: %w", err)
 		}
 		fmt.Fprintf(env.Out, "%s (%s) has access until it goes unused for an hour\n", name, m.Address)
 		return nil
@@ -535,11 +396,7 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 	if enrolled {
 		return env.joinAnother(ctx, *relayURL, *pin, enroll.MembershipRequest{Token: token, Name: *name, Role: wgconf.Role(*mode)})
 	}
-	local, err := env.localNetworks()
-	if err != nil {
-		return err
-	}
-	priv, pub, err := env.genKeys()
+	priv, pub, err := wgkey.Generate(env.Rand)
 	if err != nil {
 		return err
 	}
@@ -561,9 +418,6 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkSubnet(subnet, local); err != nil {
-		return fmt.Errorf("join: %w\nthe invite is used up and the relay has registered this machine: run `aspire-wg revoke %s` on the relay host (with --relay-id %s if it has several relays), then remove that network or use a relay with another subnet, and join with a new invite", err, *name, resp.RelayID)
-	}
 	if err := os.MkdirAll(env.Dir, 0o700); err != nil {
 		return err
 	}
@@ -574,15 +428,17 @@ func cmdJoin(ctx context.Context, env Env, args []string) error {
 	if err := writeFile(conf, []byte(wgconf.RenderClient(priv, addr, n))); err != nil {
 		return err
 	}
-	// Only servers run expose, so only they publish their address.
-	if string(resp.Role) == "server" {
-		if err := env.publishAddress(netip.PrefixFrom(addr, subnet.Bits())); err != nil {
-			return err
-		}
-	}
 	fmt.Fprintf(env.Out, "joined relay %s\n", resp.RelayID)
-	fmt.Fprintf(env.Out, "joined as %s (%s) with address %s\nbring the tunnel up with: aspire-wg up\n", *name, resp.Role, addr)
+	fmt.Fprintf(env.Out, "joined as %s (%s) with address %s\n%s\n", *name, resp.Role, addr, nextStep(resp.Role))
 	return nil
+}
+
+// nextStep says what a machine does with its new role.
+func nextStep(role wgconf.Role) string {
+	if role == wgconf.RoleServer {
+		return "share your running AppHost with: aspire-wg expose"
+	}
+	return "open what is shared with you with: aspire-wg connect"
 }
 
 // FormatStatus renders `wg show <iface> dump`. Private keys are never printed.
@@ -617,137 +473,4 @@ func size(n int64) string {
 		v, u = v/1024, next
 	}
 	return fmt.Sprintf("%.1f %s", v, u)
-}
-
-// cmdExpose polls the running AppHost (`aspire describe`) and forwards its
-// loopback HTTP endpoints onto the VPN address until ctx is cancelled. A
-// failed poll leaves the current forwards in place.
-func cmdExpose(ctx context.Context, env Env, args []string) error {
-	fs := newFlags("expose")
-	apphost := fs.String("apphost", "", "AppHost file or directory (default: let aspire find it)")
-	interval := fs.Duration("interval", 5*time.Second, "how often to look for changed endpoints")
-	bindFlag := fs.String("bind", "", "address to listen on (default: this machine's VPN address)")
-	relayFlag := fs.String("relay", "", "relay enrolment URL to announce ports to (default: http://<relay VPN address>:51821)")
-	relayID := fs.String("relay-id", "", "relay to share the AppHost in (needed if this machine serves several)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *interval <= 0 {
-		return errors.New("expose: --interval must be positive")
-	}
-	prefix, prefixErr := env.vpnPrefix()
-	bind := prefix.Addr()
-	if *bindFlag != "" {
-		a, err := netip.ParseAddr(*bindFlag)
-		if err != nil {
-			return fmt.Errorf("expose: bad --bind: %w", err)
-		}
-		bind = a
-	} else if prefixErr != nil {
-		return fmt.Errorf("expose: no VPN address (run join first, or pass --bind): %w", prefixErr)
-	}
-	relayURL := *relayFlag
-	if relayURL == "" && prefixErr == nil {
-		// The relay's VPN address is the first host address of our subnet.
-		relayURL = "http://" + net.JoinHostPort(wgconf.RelayAddr(prefix).String(), strconv.Itoa(enrolPort))
-	}
-	if !bind.IsValid() || bind.IsUnspecified() {
-		return errors.New("expose: --bind must be a specific address; a wildcard would publish on every interface")
-	}
-	fw, err := env.NewForwarder(bind)
-	if err != nil {
-		return err
-	}
-	defer fw.Close()
-
-	cmd := []string{"describe", "--format", "Json", "--non-interactive", "--nologo"}
-	if *apphost != "" {
-		cmd = append(cmd, "--apphost", *apphost)
-	}
-	var lastReport, lastWarning, lastAnnounceWarning string
-	var announcedPorts []int
-	announcedOnce := false
-	// announce tells the relay which ports are open; it is retried on the
-	// next poll if it fails, and only repeated when the set changes.
-	announce := func(ctx context.Context, ports []int) {
-		if env.AnnouncePorts == nil || relayURL == "" || (announcedOnce && slices.Equal(ports, announcedPorts)) {
-			return
-		}
-		if err := env.AnnouncePorts(ctx, relayURL, *relayID, ports); err != nil {
-			if w := err.Error(); w != lastAnnounceWarning {
-				fmt.Fprintf(env.Out, "warning: could not announce ports to the relay (will retry): %v\n", err)
-				if *relayID == "" && strings.Contains(w, "(409)") {
-					fmt.Fprintln(env.Out, "this machine is a server in several relays: restart expose with --relay-id (printed by join)")
-				}
-				lastAnnounceWarning = w
-			}
-			return
-		}
-		lastAnnounceWarning = ""
-		announcedOnce, announcedPorts = true, slices.Clone(ports)
-	}
-	// Close the ports on the relay when we stop: they belong to this run.
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		announce(ctx, nil)
-	}()
-	aspire := env.Aspire
-	if aspire == "" {
-		aspire = "aspire"
-	}
-	for {
-		out, err := env.Runner.Run("", aspire, cmd...)
-		var eps []discover.Endpoint
-		if err == nil {
-			eps, err = discover.Parse([]byte(out))
-		}
-		if err != nil {
-			if w := err.Error(); w != lastWarning {
-				fmt.Fprintf(env.Out, "warning: could not read AppHost state (keeping current forwards): %v\n", err)
-				lastWarning = w
-			}
-		} else {
-			lastWarning = ""
-			ports := make([]int, len(eps))
-			for i, e := range eps {
-				ports[i] = e.Port
-			}
-			failed := fw.Sync(ports)
-			open := make([]int, 0, len(ports))
-			for _, p := range ports {
-				if failed[p] == nil {
-					open = append(open, p)
-				}
-			}
-			announce(ctx, open)
-			if r := report(bind, eps, failed); r != lastReport {
-				fmt.Fprint(env.Out, r)
-				lastReport = r
-			}
-		}
-		if env.Sleep(ctx, *interval) != nil {
-			return nil
-		}
-	}
-}
-
-func report(bind netip.Addr, eps []discover.Endpoint, failed map[int]error) string {
-	if len(eps) == 0 {
-		return "no running AppHost endpoints to expose\n"
-	}
-	var b strings.Builder
-	b.WriteString("exposed on the VPN:\n")
-	for _, e := range eps {
-		if err := failed[e.Port]; err != nil {
-			fmt.Fprintf(&b, "  port %d (%s) NOT exposed: %v\n", e.Port, e.Resource, err)
-			continue
-		}
-		note := ""
-		if e.Scheme == "https" {
-			note = " (certificate is issued for localhost)"
-		}
-		fmt.Fprintf(&b, "  %s://%s  %s/%s%s\n", e.Scheme, net.JoinHostPort(bind.String(), strconv.Itoa(e.Port)), e.Resource, e.Name, note)
-	}
-	return b.String()
 }

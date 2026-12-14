@@ -102,3 +102,24 @@ func TestListenReplacesAStaleSocketButNothingElse(t *testing.T) {
 		t.Error("the file was damaged")
 	}
 }
+
+// Without root the socket cannot be handed to another user's ownership. The
+// kernel's answer about who connects still decides who is served.
+func TestAnotherUserCanBeAllowedWithoutRoot(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can hand the socket over")
+	}
+	path := filepath.Join(socketDir(t), "agent.sock")
+	l, err := Listen(path, os.Getuid()+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve(t, l)
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o666 {
+		t.Errorf("socket mode: %v %v", fi.Mode().Perm(), err)
+	}
+	// We are not that user, although we may open the socket.
+	if got, err := get(path); err == nil {
+		t.Fatalf("served %q", got)
+	}
+}

@@ -6,33 +6,36 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"time"
 
 	"aspirewg/internal/agent"
-	"aspirewg/internal/wgconf"
+	"aspirewg/internal/relay"
 )
 
-const defaultAgentSocket = "/run/aspire-wg/agent.sock"
+// agentHost applies the agent's changes. They are all in the state, which a
+// running serve reads every second, so there is nothing else to do.
+type agentHost struct{ store *relay.Store }
 
-// agentHost applies the agent's changes with the same steps as the commands.
-type agentHost struct{ env Env }
+func (h agentHost) Apply() error                    { return nil }
+func (h agentHost) StartSession(a netip.Addr) error { return h.store.StartSession(a) }
 
-func (h agentHost) Apply() error                    { return Reload(h.env) }
-func (h agentHost) StartSession(a netip.Addr) error { return h.env.startSession(a) }
+// EndSession is called for an address being given to a new device, while the
+// store is locked. The store already ended the session of its last owner.
+func (h agentHost) EndSession(netip.Addr) error { return nil }
 
-func (h agentHost) EndSession(a netip.Addr) error {
-	_, err := h.env.Runner.Run(wgconf.EndSessionScript(a), "nft", "-f", "-")
-	return err
-}
+func (h agentHost) Sessions() (map[netip.Addr]time.Duration, error) { return h.store.Sessions() }
 
-func (h agentHost) Sessions() (map[netip.Addr]time.Duration, error) {
-	out, err := h.env.Runner.Run("", "nft", "-j", "list", "set", "inet", "aspire_wg", "session")
-	if err != nil {
-		return nil, err
+// defaultSocket is in a directory the user can make: the runtime directory, or
+// else the configuration directory.
+func (e Env) defaultSocket(runtimeDir string) string {
+	if runtimeDir != "" {
+		return filepath.Join(runtimeDir, "aspire-wg", "agent.sock")
 	}
-	return wgconf.ParseSessions([]byte(out))
+	return e.path("agent.sock")
 }
 
 func userID(nameOrID string) (int, error) {
@@ -51,7 +54,7 @@ func cmdAgent(ctx context.Context, env Env, args []string) error {
 	const agentUsage = "usage: agent --allow-user NAME|UID [--socket PATH]"
 	fs := newFlags("agent")
 	allow := fs.String("allow-user", "", "the only user who may connect")
-	socket := fs.String("socket", defaultAgentSocket, "socket path")
+	socket := fs.String("socket", env.defaultSocket(os.Getenv("XDG_RUNTIME_DIR")), "socket path")
 	if err := fs.Parse(args); err != nil || *allow == "" || fs.NArg() != 0 {
 		return errors.New(agentUsage)
 	}
@@ -71,7 +74,7 @@ func cmdAgent(ctx context.Context, env Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: agent.Handler(s, n, agentHost{env}), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
+	srv := &http.Server{Handler: agent.Handler(s, n, agentHost{s}), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan struct{})

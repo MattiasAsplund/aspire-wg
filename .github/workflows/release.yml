@@ -38,7 +38,7 @@ jobs:
         with:
           go-version-file: src/aspire-wg/go.mod
           cache-dependency-path: src/aspire-wg/go.sum
-      - run: go test ./internal/relay
+      - run: go test ./internal/relay ./internal/filelock
 
   build:
     strategy:

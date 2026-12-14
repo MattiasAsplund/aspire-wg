@@ -73,7 +73,7 @@ func cmdRelay(env Env, args []string) error {
 			}
 			return err
 		}
-		return Reload(env)
+		return nil // a running serve applies it within a second
 	}
 	return errors.New(relayUsage)
 }

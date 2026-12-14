@@ -1,12 +1,14 @@
 // End-to-end test: three LXC system containers, a relay joined to two
 // otherwise unconnected segments, a server on one and a consumer on the other.
 // aspire-wg sets up the VPN, and the consumer must reach the server's web
-// endpoints through the relay.
+// endpoints through the relay. In the containers it runs as an ordinary user:
+// no WireGuard interface, no firewall rules, nothing that needs root.
 //
 //	consumer ── awgB ── relay ── awgA ── server
 //	192.168.211.2   .211.1  .210.1   192.168.210.2
 //
-// It needs root, the lxc-* tools, wg, ip and either podman (to build the
+// The test itself needs root, for the containers and bridges: the lxc-* tools,
+// ip and either podman (to build the
 // rootfs from image/Containerfile) or a prepared ASPIRE_WG_LXC_ROOTFS:
 //
 //	sudo ASPIRE_WG_LXC=1 $(command -v go) test -count=1 -v ./internal/e2e
@@ -17,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -51,9 +52,9 @@ func requireLab(t *testing.T) {
 		t.Skip("set ASPIRE_WG_LXC=1 to run the LXC end-to-end test (needs root)")
 	}
 	if os.Geteuid() != 0 {
-		t.Skip("the LXC end-to-end test needs root (bridges and system containers); run it with sudo")
+		t.Skip("the LXC end-to-end test needs root for bridges and system containers (aspire-wg in them does not); run it with sudo")
 	}
-	for _, tool := range []string{"lxc-start", "lxc-attach", "lxc-wait", "lxc-destroy", "ip", "wg", "go"} {
+	for _, tool := range []string{"lxc-start", "lxc-attach", "lxc-wait", "lxc-destroy", "ip", "go"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s not found", tool)
 		}
@@ -139,10 +140,8 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 	requireLab(t)
 	h := lxctest.ExecRunner{}
 	lab := &lxctest.Lab{R: h, Dir: lxcDir, Base: rootfs(t, h)}
-	h.Run("", "modprobe", "wireguard") // best effort; the container may also autoload it
-	h.Run("", "modprobe", "nf_tables")
 
-	aspirewg, healthd := build(t, h, "./cmd/aspire-wg"), build(t, h, "./internal/e2e/healthd")
+	aspirewg, healthd, probe := build(t, h, "./cmd/aspire-wg"), build(t, h, "./internal/e2e/healthd"), build(t, h, "./internal/e2e/probe")
 
 	t.Cleanup(func() {
 		if err := lab.Close(); err != nil {
@@ -154,6 +153,7 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	l := newVPNLab(t, lab)
 	for _, s := range []lxctest.Spec{
 		{Name: "relay", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.relay + "/24"}, {Bridge: netB.bridge, Address: netB.relay + "/24"}}},
 		{Name: "server", NICs: []lxctest.NIC{{Bridge: netA.bridge, Address: netA.server + "/24"}}},
@@ -162,55 +162,24 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 		if err := lab.AddContainer(s); err != nil {
 			t.Fatal(err)
 		}
-		if err := lab.Put(s.Name, "/usr/local/bin/aspire-wg", aspirewg, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		l.install(s.Name, aspirewg)
+		l.put(s.Name, "/usr/local/bin/probe", probe, 0o755)
 	}
-	if err := lab.Put("server", "/usr/local/bin/healthd", healthd, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	l.put("server", "/usr/local/bin/healthd", healthd, 0o755)
 	// A stand-in for the aspire CLI: `expose` only needs `aspire describe`.
-	lab.Put("server", "/usr/local/bin/aspire", []byte("#!/bin/sh\ncat /etc/aspire-describe.json\n"), 0o755)
+	l.put("server", "/usr/local/bin/aspire", []byte("#!/bin/sh\ncat /etc/aspire-describe.json\n"), 0o755)
 	setDescribe := func(ports ...int) {
 		t.Helper()
-		if err := lab.Put("server", "/etc/aspire-describe.json", describeJSON(ports...), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		l.put("server", "/etc/aspire-describe.json", describeJSON(ports...), 0o644)
 	}
 	setDescribe()
-
-	sh := func(name, script string) string {
-		t.Helper()
-		out, err := lab.Exec(name, "sh", "-ec", script)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		return strings.TrimSpace(out)
-	}
-	// background starts a long-running command, logging to /var/log/<tag>.log.
-	background := func(name, tag, cmd string) {
-		t.Helper()
-		sh(name, fmt.Sprintf("setsid sh -c '%s' >/var/log/%s.log 2>&1 </dev/null &", cmd, tag))
-	}
-	t.Cleanup(func() {
-		if !t.Failed() {
-			return
-		}
-		for _, c := range []struct{ name, cmd string }{
-			{"relay", "cat /var/log/serve.log; wg show; nft list ruleset"},
-			{"server", "cat /var/log/expose.log; wg show; ip -br addr"},
-			{"consumer", "wg show; ip -br addr"},
-		} {
-			out, _ := lab.Exec(c.name, "sh", "-c", c.cmd+" 2>&1")
-			t.Logf("--- %s: %s\n%s", c.name, c.cmd, out)
-		}
-	})
+	l.logsOnFailure("relay", "server", "consumer")
 
 	// Underlay: the relay is reachable on one shared address from both
 	// segments, but the segments themselves are not connected.
-	sh("relay", "ip addr add "+relayVIP+"/32 dev lo")
-	sh("server", "ip route add "+relayVIP+"/32 via "+netA.relay)
-	sh("consumer", "ip route add "+relayVIP+"/32 via "+netB.relay)
+	l.sh("relay", "ip addr add "+relayVIP+"/32 dev lo")
+	l.sh("server", "ip route add "+relayVIP+"/32 via "+netA.relay)
+	l.sh("consumer", "ip route add "+relayVIP+"/32 via "+netB.relay)
 
 	t.Run("segments start out isolated", func(t *testing.T) {
 		for _, c := range []struct{ from, to string }{{"server", netB.consumer}, {"consumer", netA.server}, {"consumer", netA.relay}, {"server", netB.relay}} {
@@ -218,85 +187,82 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 				t.Errorf("%s can reach %s without the VPN", c.from, c.to)
 			}
 		}
-		for _, c := range []struct{ from, to string }{{"server", relayVIP}, {"consumer", relayVIP}} {
-			if _, err := lab.Exec(c.from, "ping", "-c1", "-W2", c.to); err != nil {
-				t.Errorf("%s cannot reach the relay: %v", c.from, err)
+		for _, from := range []string{"server", "consumer"} {
+			if _, err := lab.Exec(from, "ping", "-c1", "-W2", relayVIP); err != nil {
+				t.Errorf("%s cannot reach the relay: %v", from, err)
 			}
 		}
 	})
 
 	// Relay: consumers reach only what the server announces.
-	initOut := sh("relay", "aspire-wg init intermediate --endpoint "+relayVIP+":"+relayWGUDP)
-	m := regexp.MustCompile(`public key (\S+)`).FindStringSubmatch(initOut)
-	if m == nil {
-		t.Fatalf("no relay key in %q", initOut)
-	}
-	relayKey := m[1]
-	sh("relay", "aspire-wg up")
-	background("relay", "serve", "exec aspire-wg serve")
-	eventually(t, "enrolment endpoint", 15*time.Second, func() error {
-		_, err := lab.Exec("relay", "curl", "-s", "-o", "/dev/null", "--max-time", "2", enrolURL+"/")
-		return err
-	})
+	l.startRelay()
+	l.join("server", "", "server", "server")
+	l.join("consumer", "", "consumer", "consumer")
 
-	vpnAddr := map[string]string{}
-	join := func(name, role string) {
-		t.Helper()
-		inv := sh("relay", "aspire-wg invite --role "+role+" --url "+enrolURL)
-		tok := regexp.MustCompile(`join (\S+) --relay`).FindStringSubmatch(inv)
-		if tok == nil {
-			t.Fatalf("no token in %q", inv)
-		}
-		out := sh(name, fmt.Sprintf("aspire-wg join %s --relay %s --relay-key %s --name %s --mode %s", tok[1], enrolURL, relayKey, name, role))
-		a := regexp.MustCompile(`with address (\S+)`).FindStringSubmatch(out)
-		if a == nil {
-			t.Fatalf("no address in %q", out)
-		}
-		vpnAddr[name] = a[1]
-		sh(name, "aspire-wg up")
-	}
-	join("server", "server")
-	join("consumer", "consumer")
-
-	// Server: two web services on loopback, published by `expose`.
-	background("server", "web", "exec healthd -listen 127.0.0.1:5000 -name web")
-	background("server", "api", "exec healthd -listen 127.0.0.1:5001 -name api")
-	// On the VPN address but not part of the AppHost: only the firewall can stop it.
-	background("server", "other", "exec healthd -listen "+vpnAddr["server"]+":5002 -name other")
+	// Server: two web services on loopback, published by `expose`, and one
+	// that is not part of the AppHost.
+	l.background("server", "web", "exec healthd -listen 127.0.0.1:5000 -name web")
+	l.background("server", "api", "exec healthd -listen 127.0.0.1:5001 -name api")
+	l.background("server", "other", "exec healthd -listen 127.0.0.1:5002 -name other")
 	setDescribe(5000, 5001)
-	background("server", "expose", "exec aspire-wg expose --interval 1s")
+	const expose = "expose --interval 1s"
+	l.background("server", "expose", "exec aspire-wg "+expose)
+	l.connect("consumer")
 
-	get := func(port int) (string, error) {
-		return lab.Exec("consumer", "curl", "-sS", "--max-time", "3", fmt.Sprintf("http://%s:%d/healthz", vpnAddr["server"], port))
+	t.Run("consumer reaches the server's endpoints through the relay", func(t *testing.T) {
+		l.t = t
+		l.reaches("consumer", "server", 5000, "web")
+		l.reaches("consumer", "server", 5001, "api")
+	})
+	l.t = t
+	if t.Failed() {
+		return
 	}
 
-	t.Run("consumer reaches the server's endpoint through the relay", func(t *testing.T) {
-		eventually(t, "health check from the consumer", 30*time.Second, func() error {
-			out, err := get(5000)
-			if err != nil {
-				return err
-			}
-			if !strings.Contains(out, `"status":"ok"`) || !strings.Contains(out, `"service":"web"`) {
-				return fmt.Errorf("unexpected body %q", out)
-			}
-			return nil
-		})
+	t.Run("nothing needs privileges", func(t *testing.T) {
+		l.t = t
+		l.unprivileged("relay", "server", "consumer")
 	})
 
-	t.Run("relay blocks ports the server did not announce", func(t *testing.T) {
-		eventually(t, "the unannounced listener to answer the relay", 10*time.Second, func() error {
-			_, err := lab.Exec("relay", "curl", "-sS", "--max-time", "3", "http://"+vpnAddr["server"]+":5002/healthz")
-			return err
-		})
-		if out, err := get(5002); err == nil {
-			t.Errorf("port 5002 reachable although it was never announced: %s", out)
+	t.Run("nothing listens that should not", func(t *testing.T) {
+		l.t = t
+		// The consumer's ports are for its own machine only.
+		for _, line := range strings.Split(l.sh("consumer", "ss -Hltnp"), "\n") {
+			if f := strings.Fields(line); strings.Contains(line, `"aspire-wg"`) && !strings.HasPrefix(f[3], "127.0.0.1:") {
+				t.Errorf("consumer listens beyond loopback: %s", line)
+			}
+		}
+		// The server listens inside the tunnel only: nothing on its interfaces.
+		if out := l.sh("server", "ss -Hltnp"); strings.Contains(out, `"aspire-wg"`) {
+			t.Errorf("server listens on its host:\n%s", out)
 		}
 	})
 
-	t.Run("server cannot initiate towards the consumer", func(t *testing.T) {
-		if _, err := lab.Exec("server", "ping", "-c1", "-W2", vpnAddr["consumer"]); err == nil {
-			t.Error("server reached the consumer")
-		}
+	t.Run("a hostile consumer gets the announced ports and nothing else", func(t *testing.T) {
+		l.t = t
+		server := l.vpn["server"]
+		l.hostile("consumer", "connect --interval 1s", map[string]string{
+			"connect:" + server + ":5000":    "open",
+			"connect:" + server + ":5002":    "refused",
+			"connect:127.0.0.1:51821":        "refused",
+			"connect:10.213.0.1:51821":       "refused",
+			"connect:" + netA.server + ":22": "refused",
+			"dial:" + server + ":5000":       "refused", // no route between peers
+			"dial:10.213.0.1:22":             "refused",
+			"dial:127.0.0.1:51821":           "refused",
+		})
+		l.reaches("consumer", "server", 5000, "web")
+	})
+
+	t.Run("a hostile server cannot reach the consumer", func(t *testing.T) {
+		l.t = t
+		l.background("consumer", "local", "exec healthd -listen 127.0.0.1:7000 -name local")
+		l.hostile("server", expose, map[string]string{
+			"dial:" + l.vpn["consumer"] + ":7000":    "refused",
+			"connect:" + l.vpn["consumer"] + ":7000": "refused",
+			"connect:" + l.vpn["server"] + ":5000":   "refused", // it is not a consumer
+		})
+		l.reaches("consumer", "server", 5000, "web")
 	})
 
 	t.Run("consumer cannot reach the server outside the VPN", func(t *testing.T) {
@@ -306,24 +272,19 @@ func TestConsumerReachesServerThroughRelay(t *testing.T) {
 	})
 
 	t.Run("forwards follow the AppHost", func(t *testing.T) {
+		l.t = t
 		setDescribe(5001) // web goes away
-		eventually(t, "endpoint to close", 20*time.Second, func() error {
-			if _, err := get(5000); err == nil {
-				return fmt.Errorf("port 5000 still reachable")
-			}
-			return nil
-		})
+		l.notOffered("consumer", "server", 5000)
+		l.reaches("consumer", "server", 5001, "api")
 		setDescribe(5000, 5001)
-		eventually(t, "endpoint to return", 20*time.Second, func() error { _, err := get(5000); return err })
+		l.reaches("consumer", "server", 5000, "web")
 	})
 
-	t.Run("a revoked consumer loses access", func(t *testing.T) {
-		sh("relay", "aspire-wg revoke consumer")
-		eventually(t, "access to be cut", 20*time.Second, func() error {
-			if _, err := get(5000); err == nil {
-				return fmt.Errorf("still reachable")
-			}
-			return nil
-		})
+	t.Run("a revoked consumer loses access, open connections included", func(t *testing.T) {
+		l.t = t
+		l.stream("consumer", "server", 5000)
+		l.sh("relay", "aspire-wg revoke consumer")
+		l.stalls("consumer")
+		l.refused("consumer", "server", 5000)
 	})
 }

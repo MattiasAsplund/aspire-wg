@@ -205,7 +205,7 @@ func TestAnnounceIsRefusedForConsumersStrangersAndGarbage(t *testing.T) {
 		"bad port":        {srv.Address.String() + ":1", `{"ports":[70000]}`, 400},
 		"not json":        {srv.Address.String() + ":1", `ports=80`, 400},
 		"unknown field":   {srv.Address.String() + ":1", `{"ports":[80],"role":"x"}`, 400},
-		"too large":       {srv.Address.String() + ":1", `{"ports":[` + strings.Repeat("80,", 5000) + `80]}`, 413},
+		"too large":       {srv.Address.String() + ":1", `{"ports":[` + strings.Repeat("80,", 50000) + `80]}`, 413},
 	} {
 		if w := announce(h, c.remote, c.body); w.Code != c.want {
 			t.Errorf("%s: got %d want %d", name, w.Code, c.want)

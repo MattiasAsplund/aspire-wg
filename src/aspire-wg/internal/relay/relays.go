@@ -134,6 +134,7 @@ func (st *state) publicKey(addr netip.Addr) string {
 func (st *state) member(m membership) Member {
 	return Member{RelayID: m.RelayID, Peer: wgconf.Peer{
 		Name: m.Name, Role: m.Role, PublicKey: st.publicKey(m.Address), Address: m.Address, Ports: slices.Clone(m.Ports),
+		Resources: slices.Clone(m.Resources),
 	}}
 }
 
@@ -147,10 +148,15 @@ func (st *state) members(relayID string) []Member {
 	return out
 }
 
-// dropUnusedDevices removes devices without a membership, freeing their addresses.
+// dropUnusedDevices removes devices without a membership, freeing their
+// addresses, and ends their sessions so that the next owner starts without one.
 func (st *state) dropUnusedDevices() {
 	st.Devices = slices.DeleteFunc(st.Devices, func(d device) bool {
-		return !slices.ContainsFunc(st.Memberships, func(m membership) bool { return m.Address == d.Address })
+		unused := !slices.ContainsFunc(st.Memberships, func(m membership) bool { return m.Address == d.Address })
+		if unused {
+			st.dropSession(d.Address)
+		}
+		return unused
 	})
 }
 
